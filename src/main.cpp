@@ -18,7 +18,7 @@
 // Slot configuration (Apple ][+ 48K)
 //
 //   slot 0  Saturn 128K RAM Board
-//   slot 2  Super Serial Card (TCP port 1977)
+//   slot 2  Super Serial Card + ESP WiFi modem (Hayes AT over TCP)
 //   slot 3  Videx Videoterm (80 columns)
 //   slot 4  Microsoft Z80 SoftCard            (-mb4: Mockingboard here, no Z80)
 //   slot 5  Mockingboard                      (-mb4: empty)
@@ -52,6 +52,7 @@ using namespace std;
 #include "card_prodos.h"
 #include "card_diskii.h"
 #include "card_ssc.h"
+#include "esp_modem.h"
 #include "card_mockingboard.h"
 #include "card_z80softcard.h"
 #include "apple_audio.h"
@@ -61,6 +62,7 @@ SaturnCard saturncard;
 ProdosCard prodoscard;
 DiskIICard diskiicard;
 SuperSerialCard ssccard;
+EspModem *modem = NULL;          // ESP WiFi modem (Baffa 2+ emulator) on the SSC serial port
 MockingboardCard mockingboardcard;
 Z80SoftCard z80card;
 AppleAudio audio;
@@ -824,7 +826,8 @@ static void print_help() {
 		"  -mb4               Mockingboard in slot 4 (removes the Z80 SoftCard, slot 5 empty)\n"
 		"  -noz80 -nomb -nossc -novidex -nosaturn   remove a card\n"
 		"  -sscrom <file>     Super Serial Card firmware (default ssc.rom)\n"
-		"  -port <n>          Super Serial Card TCP port (default 1977, 0 = off)\n"
+		"  -modem-listen <n>  the modem on the Super Serial Card accepts incoming TCP\n"
+		"                     calls on port n (RING, answer with ATA or ATS0=1)\n"
 		"  -mono              monochrome monitor\n"
 		"  -warp              run as fast as possible\n"
 		"  -nosound           no audio\n"
@@ -887,7 +890,7 @@ int main(int argc, char *argv[])
 	bool s7_explicit = false, s7_off = false;
 	int scale = 2;
 	bool serial_echo = false;
-	bool port_explicit = false;
+	int modem_listen = 0;
 	int trace_frame = -1;
 
 	for (int i = 1; i < argc; i++) {
@@ -907,7 +910,7 @@ int main(int argc, char *argv[])
 		else if (!strcmp(a, "-novidex")) card_videx = false;
 		else if (!strcmp(a, "-nosaturn")) card_saturn = false;
 		else if (!strcmp(a, "-sscrom") && has_next) ssc_rom_filename = argv[++i];
-		else if (!strcmp(a, "-port") && has_next) { ssc_tcp_port = atoi(argv[++i]); port_explicit = true; }
+		else if ((!strcmp(a, "-modem-listen") || !strcmp(a, "-port")) && has_next) modem_listen = atoi(argv[++i]);
 		else if (!strcmp(a, "-mono")) monochrome = true;
 		else if (!strcmp(a, "-warp")) warp = true;
 		else if (!strcmp(a, "-nosound")) sound = false;
@@ -948,7 +951,11 @@ int main(int argc, char *argv[])
 	}
 	///////////////////////////////////////////////////////////////////////////
 	if (card_ssc) {
-		ssccard.init(ssc_rom_filename, (headless && !port_explicit) ? 0 : ssc_tcp_port);
+		modem = new EspModem(modem_listen);
+		ssccard.init(ssc_rom_filename, modem);
+		printf("SSC slot %d: ESP modem (Hayes AT / TCP)", ssc_slot);
+		if (modem_listen > 0) printf(", answering calls on TCP port %d", modem_listen);
+		printf("\n");
 		ssccard.echo_stdout = serial_echo;
 	}
 	///////////////////////////////////////////////////////////////////////////
@@ -1119,7 +1126,7 @@ int main(int argc, char *argv[])
 		int frames_to_run = warp ? 10 : 1;
 		for (int f = 0; f < frames_to_run; f++) {
 			run_cycles(CYCLES_PER_FRAME);
-			if (card_ssc) ssccard.poll();
+			if (card_ssc) ssccard.poll((uint64_t)(getclockticks() * 1000.0 / CPU_CLOCK));
 			if (warp)
 				audio.skip_frame(getclockticks(), card_mockingboard ? &mockingboardcard : NULL);
 			else
@@ -1169,6 +1176,7 @@ int main(int argc, char *argv[])
 	if (screenshot) save_screenshot(screenshot);
 
 	if (card_diskii) diskiicard.flush_all();
+	delete modem;
 	audio.close();
 	if (joystick) SDL_JoystickClose(joystick);
 	if (texture) SDL_DestroyTexture(texture);

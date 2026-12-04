@@ -29,6 +29,7 @@
     <ClCompile Include="..\..\..\src\keyboard.cpp" />
     <ClCompile Include="..\..\..\src\screen.cpp" />
     <ClCompile Include="..\..\..\src\z80.cpp" />
+    <ClCompile Include="..\..\..\src\esp_modem.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\..\include\byte_utils.h" />
@@ -50,6 +51,9 @@
     <ClInclude Include="..\..\..\include\card_ssc.h" />
     <ClInclude Include="..\..\..\include\card_z80softcard.h" />
     <ClInclude Include="..\..\..\include\z80.h" />
+    <ClInclude Include="..\..\..\include\esp_modem.h" />
+    <ClInclude Include="..\..\..\include\serial.h" />
+    <ClInclude Include="..\..\..\include\net.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

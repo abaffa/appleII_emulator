@@ -21,7 +21,7 @@ Apple ][+ with 48K, 1.023 MHz 6502 (59.92 frames per second) and these cards:
 | Slot | Card | Notes |
 |------|------|-------|
 | 0 | Saturn 128K RAM Board | language card compatible, 8 x 16K banks (`$C080-$C08F`) |
-| 2 | Super Serial Card | 6551 ACIA, serial line = TCP port 1977 (`telnet localhost 1977`) |
+| 2 | Super Serial Card | 6551 ACIA connected to the ESP WiFi modem emulation of the Baffa 2+ emulator (Hayes AT over TCP) |
 | 3 | Videx Videoterm | 80 columns, enabled by `PR#3`, soft video switch on AN0 |
 | 4 | Microsoft Z80 SoftCard | Z80 at ~2 MHz, CPU switch by writing to `$C400` (`$E400` on the Z80) |
 | 5 | Mockingboard | 2 x 6522 + 2 x AY-3-8910, stereo, timer IRQs |
@@ -64,7 +64,7 @@ Windows: `Makefile` / `Makefile_win` (MinGW, SDL2 headers in `include/SDL2` and 
     -nos7                    no card in slot 7
     -mb4                     Mockingboard in slot 4, removes the Z80 SoftCard
     -noz80 -nomb -nossc -novidex -nosaturn   remove a card
-    -port <n>                Super Serial Card TCP port (default 1977, 0 = off)
+    -modem-listen <n>        the modem accepts incoming TCP calls on port n (RING)
     -rom <file>  -video <file>  -disk2rom <file>  -sscrom <file>
     -mono                    monochrome monitor
     -warp                    run as fast as possible
@@ -100,7 +100,35 @@ Example, running a game that needs a Mockingboard in slot 4:
 
     ./bin/main -mb4 -d1 game.dsk
 
-Example, Super Serial Card: `telnet localhost 1977`, then on the Apple `PR#2` / `IN#2`.
+## Super Serial Card + WiFi modem
+
+The serial port of the Super Serial Card (slot 2) is connected to the same ESP "WiFi Hayes
+modem" emulation used by the [Baffa 2+ emulator](https://github.com/abaffa/baffa-2_emulator)
+(`src/esp_modem.cpp`, `include/esp_modem.h`, `include/net.h`, `include/serial.h`).
+
+| Command | |
+|---|---|
+| `AT`, `ATZ`, `AT&F`, `ATI` | OK / reset / info |
+| `ATE0/1`, `ATV0/1`, `ATQ0/1` | echo, verbose result codes, quiet |
+| `ATDT host[:port]` | connect by TCP (default port 23), `CONNECT` or `NO CARRIER` |
+| `+++` (1 s guard time), `ATO`, `ATH` | command mode, back online, hang up |
+| `ATA`, `ATS0=n` | answer / auto answer an incoming call (`-modem-listen <port>`) |
+| `ATNET0/1` | telnet IAC handling off / on |
+
+From Applesoft:
+
+    PR#2
+    PRINT "ATDT bbs.example.com:23"
+    PR#0
+    IN#2
+
+The DIP switches are set to 9600 baud, 7 data bits, no parity, so the characters sent by the
+firmware (bit 7 set on the Apple) reach the modem as plain ASCII. Programs that program the
+6551 directly for 8 bits send and receive 8 bit data. DSR and DCD are always active (like a
+modem set with `AT&C0`); the carrier is reported with `CONNECT` / `NO CARRIER`.
+
+With `-modem-listen 6400`, `telnet <host> 6400` from another computer makes the modem send
+`RING`; answer with `ATA`, or set `ATS0=1` to answer automatically.
 
 ## Credits
 
