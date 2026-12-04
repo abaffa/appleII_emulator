@@ -1,45 +1,27 @@
+# MinGW (Windows). SDL2 for MinGW: put the headers in ./include/SDL2 and the
+# libraries (libSDL2.a / libSDL2main.a or the .dll.a import libs) in ./lib
 INCLUDES= -I ./include
 FLAGS = -O3 -std=c++11
+LIBS = -L ./lib -lmingw32 -lSDL2main -lSDL2 -lws2_32 -lstdc++ -lm
 
-OBJECTS=./build/hw_web.o ./build/linkedlist.o ./build/queue_ll.o ./build/tasm_opcode.o ./build/utils.o ./build/memory.o ./build/keyboard.o ./build/screen.o ./build/6502.o ./build/6821.o
+OBJECTS=./build/6502.o ./build/z80.o ./build/esp_modem.o
 
-all: ${OBJECTS} 
-		gcc ${FLAGS} ${INCLUDES} ./src/main.cpp ${OBJECTS} -L ./lib -lmingw32  -lwsock32 -o ./bin/main.exe	
-		
-./build/hw_web.o:src/hw_web.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/hw_web.cpp -c -o ./build/hw_web.o
+HEADERS=./include/card_saturn_mem.h ./include/card_videx.h ./include/card_prodos.h ./include/card_diskii.h \
+	./include/card_ssc.h ./include/card_mockingboard.h ./include/card_z80softcard.h ./include/apple_audio.h \
+	./include/config.h ./include/6502.h ./include/z80.h \
+	./include/esp_modem.h ./include/serial.h ./include/net.h
 
-./build/hw_tty.h.o:src/hw_tty.h.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/hw_tty.h.cpp -c -o ./build/hw_tty.h.o
+all: ${OBJECTS} ./src/main.cpp ${HEADERS}
+	g++ ${FLAGS} ${INCLUDES} ./src/main.cpp ${OBJECTS} ${LIBS} -o ./bin/main.exe
 
-./build/linkedlist.o:src/linkedlist.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/linkedlist.cpp -c -o ./build/linkedlist.o
+./build/6502.o:src/6502.cpp include/6502.h
+	g++ ${FLAGS} ${INCLUDES} ./src/6502.cpp -c -o ./build/6502.o
 
-./build/queue_ll.o:src/queue_ll.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/queue_ll.cpp -c -o ./build/queue_ll.o
+./build/z80.o:src/z80.cpp include/z80.h
+	g++ ${FLAGS} ${INCLUDES} ./src/z80.cpp -c -o ./build/z80.o
 
-./build/tasm_opcode.o:src/tasm_opcode.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/tasm_opcode.cpp -c -o ./build/tasm_opcode.o
-
-./build/utils.o:src/utils.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/utils.cpp -c -o ./build/utils.o
-
-./build/memory.o:src/memory.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/memory.cpp -c -o ./build/memory.o
-
-./build/keyboard.o:src/keyboard.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/keyboard.cpp -c -o ./build/keyboard.o
-
-./build/screen.o:src/screen.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/screen.cpp -c -o ./build/screen.o
-
-./build/6502.o:src/6502.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/6502.cpp -c -o ./build/6502.o
-
-./build/6821.o:src/6821.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/6821.cpp -c -o ./build/6821.o	
-	gcc ${FLAGS} ${INCLUDES} ./src/6502.cpp -c -o ./build/6502.o
-
+./build/esp_modem.o:src/esp_modem.cpp include/esp_modem.h include/serial.h include/net.h
+	g++ ${FLAGS} ${INCLUDES} ./src/esp_modem.cpp -c -o ./build/esp_modem.o
 
 clean:
 	del build\* /q

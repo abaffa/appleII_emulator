@@ -1,46 +1,32 @@
-INCLUDES= -I ./include
+INCLUDES= -I ./include $(shell sdl2-config --cflags)
 FLAGS = -O3 -std=c++11
+LIBS = $(shell sdl2-config --libs) -lstdc++ -lm -pthread
 
-OBJECTS=./build/hw_web.o ./build/linkedlist.o ./build/queue_ll.o ./build/tasm_opcode.o ./build/utils.o ./build/memory.o ./build/keyboard.o ./build/screen.o ./build/6502.o ./build/6821.o ./build/hw_tty.o 
+OBJECTS=./build/6502.o ./build/z80.o ./build/esp_modem.o
 
-all: ${OBJECTS} 
-		gcc ${FLAGS} ${INCLUDES} ./src/main.cpp ${OBJECTS} -L ./lib -lstdc++ -lm -lncurses -pthread -o ./bin/main
-		
-./build/hw_web.o:src/hw_web.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/hw_web.cpp -c -o ./build/hw_web.o
+HEADERS=./include/card_saturn_mem.h ./include/card_videx.h ./include/card_prodos.h ./include/card_diskii.h \
+	./include/card_ssc.h ./include/card_mockingboard.h ./include/card_z80softcard.h ./include/apple_audio.h \
+	./include/config.h ./include/6502.h ./include/z80.h \
+	./include/esp_modem.h ./include/serial.h ./include/net.h
 
-./build/hw_tty.o:src/hw_tty.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/hw_tty.cpp -c -o ./build/hw_tty.o
+all: ./bin ./build ${OBJECTS} ./src/main.cpp ${HEADERS}
+	g++ ${FLAGS} ${INCLUDES} ./src/main.cpp ${OBJECTS} ${LIBS} -o ./bin/main
 
-./build/linkedlist.o:src/linkedlist.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/linkedlist.cpp -c -o ./build/linkedlist.o
+./bin:
+	mkdir -p ./bin
 
-./build/queue_ll.o:src/queue_ll.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/queue_ll.cpp -c -o ./build/queue_ll.o
+./build:
+	mkdir -p ./build
 
-./build/tasm_opcode.o:src/tasm_opcode.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/tasm_opcode.cpp -c -o ./build/tasm_opcode.o
+./build/6502.o:src/6502.cpp include/6502.h
+	g++ ${FLAGS} ${INCLUDES} ./src/6502.cpp -c -o ./build/6502.o
 
-./build/utils.o:src/utils.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/utils.cpp -c -o ./build/utils.o
+./build/z80.o:src/z80.cpp include/z80.h
+	g++ ${FLAGS} ${INCLUDES} ./src/z80.cpp -c -o ./build/z80.o
 
-./build/memory.o:src/memory.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/memory.cpp -c -o ./build/memory.o
-
-./build/keyboard.o:src/keyboard.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/keyboard.cpp -c -o ./build/keyboard.o
-
-./build/screen.o:src/screen.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/screen.cpp -c -o ./build/screen.o
-
-./build/6502.o:src/6502.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/6502.cpp -c -o ./build/6502.o
-
-./build/6821.o:src/6821.cpp
-	gcc ${FLAGS} ${INCLUDES} ./src/6821.cpp -c -o ./build/6821.o	
-	
-
+./build/esp_modem.o:src/esp_modem.cpp include/esp_modem.h include/serial.h include/net.h
+	g++ ${FLAGS} ${INCLUDES} ./src/esp_modem.cpp -c -o ./build/esp_modem.o
 
 clean:
-	rm build/* 
-	rm bin/main
+	rm -f build/* 
+	rm -f bin/main
