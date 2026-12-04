@@ -78,14 +78,14 @@ class VidexCard {
 
 private:
 	uint8_t videx_rom[0x400]; // 0x0400 at C800-CBFF 
-	uint8_t videx_chars[0xfff]; // 0x0-0x7ff rom 1 | 0x800-0xfff rom2 character rom (12x8) Matrix)  
+	uint8_t videx_chars[0x1000]; // 0x0-0x7ff rom 1 | 0x800-0xfff rom2 character rom (12x8) Matrix)  
 	uint8_t videx_vram[2048]; // 0x0800 at CC00-CDFF in 4 banks of 0x1FF
 
 
 	// internal variables 
 	int videx_bankSLOT, videx_regvalSLOT;  // active memory bank, selected register 
 
-	unsigned char videx_regSLOT[17];// registers of the CRT-controller 
+	unsigned char videx_regSLOT[18];// registers of the CRT-controller 
 	//int videx_oldcursorSLOT;	  // old cursor position 
 	//int videx_upperSLOT, videx_lowerSLOT;  // cursor size 
 
@@ -136,12 +136,11 @@ public:
 		//define current memory bank
 		videx_bankSLOT = (adr & 0x000c) >> 2;
 
-		if (adr & 0x0001)
-			// get current register value
-			value = videx_regSLOT[videx_regvalSLOT];
-		else 
-			// define current register
-			videx_regvalSLOT = value;
+		if (adr & 0x0001) {
+			// get current register value (only cursor and light pen registers are readable)
+			if (videx_regvalSLOT <= 17)
+				value = videx_regSLOT[videx_regvalSLOT];
+		}
 
 		//printf("VIDEX DEV [R] %04X = %02X\n", adr, value);
 		return value;
@@ -157,6 +156,7 @@ public:
 		if (adr & 0x0001)
 		{
 			// set current register value
+			if (videx_regvalSLOT > 17) return;
 			videx_regSLOT[videx_regvalSLOT] = value;
 
 			if ((videx_regvalSLOT == 10) || (videx_regvalSLOT == 11))
@@ -180,7 +180,7 @@ public:
 		}
 		else
 			// define current register
-			videx_regvalSLOT = value;
+			videx_regvalSLOT = value & 0x1F;
 
 		//printf("VIDEX DEV [W] %04X = %02X\n", adr, value);
 	}
@@ -198,26 +198,25 @@ public:
 	}
 
 	// Read Video Memory using position x, y
-	int8_t getCSLOTXX(int col, int row) {
+	uint8_t getCSLOTXX(int col, int row) {
 		int vstart = ((videx_regSLOT[12] << 8) | videx_regSLOT[13]);
-		int vcursor = ((videx_regSLOT[14] << 8) | videx_regSLOT[15]);
 
-		int vaddr = (((row * 80) + col) + vstart) % 0x800;
+		int vaddr = (((row * 80) + col) + vstart) & 0x7FF;
 		
 		return videx_vram[vaddr];
 	}
 	
 	// Read Character Rom (Char/scanline)
-	int8_t getVideoBits(int8_t keycode, int line) {
+	uint8_t getVideoBits(uint8_t keycode, int line) {
 
-		return videx_chars[keycode * 16 + line];
+		return videx_chars[(keycode * 16 + line) & 0xFFF];
 	}
 
 	// Is cursor at defined x, y?
 	bool isCursorPosition(int col, int row) {
 		int vstart = ((videx_regSLOT[12] << 8) | videx_regSLOT[13]);
 		int vcursor = ((videx_regSLOT[14] << 8) | videx_regSLOT[15]);
-		return vcursor == (((row * 80) + col) + vstart);
+		return (vcursor & 0x7FF) == ((((row * 80) + col) + vstart) & 0x7FF);
 	}
 
 	// IOSTB - Get Rom or VRam 
@@ -251,29 +250,29 @@ public:
 	}
 
 
-	void card_videx_init() {
+	void card_videx_init(const char *firmware_filename = "videx_firmware.rom", const char *chars_filename = "videx_chars.rom") {
 
 		FILE *g;
 		int i;
 		int value, bits, crow, ccol;
 
 		// Read videx rom 
-		printf("Loading rom: videx_firmware.rom\n");
-		g = fopen("videx_firmware.rom", "r");
+		printf("Loading rom: %s\n", firmware_filename);
+		g = fopen(firmware_filename, "rb");
 		if (g == 0)
 		{
-			fprintf(stderr, "can't find 'videx_firmware.rom'.\n");
+			fprintf(stderr, "can't find '%s'.\n", firmware_filename);
 			exit(1);
 		}
 		fread(videx_rom, 1, 0x0400, g);
 		fclose(g);
 
 		// Read videx character rom 
-		printf("Loading rom: videx_chars.rom\n");
-		g = fopen("videx_chars.rom", "r");
+		printf("Loading rom: %s\n", chars_filename);
+		g = fopen(chars_filename, "rb");
 		if (g == 0)
 		{
-			fprintf(stderr, "can't find 'videx_chars.rom'.\n");
+			fprintf(stderr, "can't find '%s'.\n", chars_filename);
 			exit(1);
 		}
 		fread(videx_chars, 1, 0x1000, g);
@@ -300,12 +299,13 @@ public:
 		videx_regSLOT[14] = 0x0;
 		videx_regSLOT[15] = 0x0;
 		videx_regSLOT[16] = 0x0;
+		videx_regSLOT[17] = 0x0;
 		//videx_upperSLOT = 0;
 		//videx_lowerSLOT = 8;
 		//videx_oldcursorSLOT = 0;
 
 		for (i = 0; i < 2048; i++)
-			videx_vram[i] = i & 0xff;
+			videx_vram[i] = 0x20;
 
 		modifySLOT();
 	}

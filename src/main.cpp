@@ -3,7 +3,7 @@
 //
 ////// BEGIN LICENSE NOTICE//////
 //
-//Apple][+ Emulator 
+//Apple][+ Emulator
 //
 //Copyright(C) 2023 Augusto Baffa, (baffa-6502.baffasoft.com.br)
 //
@@ -15,6 +15,16 @@
 //
 ////// END LICENSE NOTICE//////
 //
+// Slot configuration (Apple ][+ 48K)
+//
+//   slot 0  Saturn 128K RAM Board
+//   slot 2  Super Serial Card (TCP port 1977)
+//   slot 3  Videx Videoterm (80 columns)
+//   slot 4  Microsoft Z80 SoftCard            (-mb4: Mockingboard here, no Z80)
+//   slot 5  Mockingboard                      (-mb4: empty)
+//   slot 6  Disk II interface, drive 1 and drive 2
+//   slot 7  ProDOS ROM drive (GamesWithFirmware.po) - when no disk is in drive 1
+//
 
 #include <stdio.h>
 #include <stdint.h>
@@ -24,57 +34,36 @@
 #include <signal.h>
 #include <time.h>
 #include <errno.h>
+#include <string>
+#include <deque>
 #include "6502.h"
-#include "utils.h"
-#include "keyboard.h"
+#include "config.h"
 
 #include "SDL2/SDL.h"
 
-#ifdef _MSC_VER    
+#ifdef _MSC_VER
 #include <windows.h>
-#include <conio.h>
 #endif
 
-
-#ifdef __MINGW32__
-#include <conio.h>
-#endif
-
-#if defined(__linux__) || defined(__MINGW32__)
-#include <fcntl.h>
-#include <pthread.h> 
-#else
-#include <mutex> 
-#endif
-
-#if defined(__linux__) || defined(__MINGW32__)
-#include <time.h>
-#else
-#include <chrono>
-using namespace std::chrono;
-
-#endif
-
-#include <queue>
 using namespace std;
-
-#ifdef _MSC_VER    
-mutex mtx_out;
-condition_variable cv_out;
-
-#else
-pthread_mutex_t mtx_out;
-#endif
 
 #include "card_saturn_mem.h"
 #include "card_videx.h"
 #include "card_prodos.h"
+#include "card_diskii.h"
+#include "card_ssc.h"
+#include "card_mockingboard.h"
+#include "card_z80softcard.h"
+#include "apple_audio.h"
 
 VidexCard videxcard;
 SaturnCard saturncard;
 ProdosCard prodoscard;
-
-struct keyboard keyboard;
+DiskIICard diskiicard;
+SuperSerialCard ssccard;
+MockingboardCard mockingboardcard;
+Z80SoftCard z80card;
+AppleAudio audio;
 
 static uint8_t rom[0x10000];	/* Covers the banked card */
 static uint8_t ram[0x10000];	/* Covers the banked card */
@@ -82,23 +71,11 @@ static uint8_t video_rom[0x800];
 
 #define VIDEO_ROM  0
 
-static uint8_t fast = 0;
-
-static uint16_t addrinvert = 0x0000;
-
-static uint16_t tstate_steps = 200;	/* 4MHz */
-
-/* Who is pulling on the interrupt line */
-
-static uint8_t live_irq;
-
-
-#define IRQ_VIA		3
-#define IRQ_PIA		33
-
-//static struct via6522 *via;
-//static struct m6821 *pia;
-
+// Apple ][+ timing: 14.31818 MHz / 14 (with the long cycle every line)
+#define CPU_CLOCK          1020484.0
+#define CYCLES_PER_LINE    65
+#define LINES_PER_FRAME    262
+#define CYCLES_PER_FRAME   (CYCLES_PER_LINE * LINES_PER_FRAME)   // 17030 -> 59.92 Hz
 
 static volatile int done;
 
@@ -109,1172 +86,1095 @@ static volatile int done;
 #define TRACE_ROM	16
 #define TRACE_SLOT	32
 #define TRACE_CPU	128
-#define TRACE_VIA	4096
-#define TRACE_PIA	8192
 
 static int trace = 0;
-
-
 
 static bool shift = false;
 static bool ctrl = false;
 
-
-
 bool DEV_SEL_SLOTS[8];
 bool IO_SEL_SLOTS[8];
 
-
-bool text_mode = false;
+bool text_mode = true;
 bool mix_mode = false;
 bool video_page2 = false;
 bool hires_mode = false;
+bool annunciator[4] = { false, false, false, false };
 
 int blink = 0;
-char lastchar = 0;
-//bool ROM_CS = true;
+uint8_t lastchar = 0;          // keyboard data latch ($C000), bit 7 = strobe
 bool INH = true;
 bool IOSLOTS = false;
 bool F12_15 = false;
 
-char *filename = "appleIIp.rom";
+int c8_slot = -1;              // slot that owns the $C800-$CFFF expansion ROM space
+
+// paddles / buttons
+uint8_t paddle[4] = { 127, 127, 127, 127 };
+bool button[3] = { false, false, false };
+uint64_t paddle_trigger = 0;
+SDL_Joystick *joystick = NULL;
+
+bool monochrome = false;
+bool warp = false;
+bool headless = false;
+
+std::deque<uint8_t> key_queue;     // pasted / injected text
+int key_queue_delay = 0;
+
+const char *filename = "appleIIp.rom";
 
 #if VIDEO_ROM == 0
 //char *video_filename = "appleII_video.rom";
-char *video_filename = "appleII_video_small.rom";
-
+const char *video_filename = "appleII_video_small.rom";
 #elif VIDEO_ROM == 1
-char *video_filename = "appleII_videoiie.rom";
+const char *video_filename = "appleII_videoiie.rom";
 #endif
 
-char *drive_filename = "GamesWithFirmware.po";
+const char *drive_filename = "GamesWithFirmware.po";
 //char *drive_filename = "BlankDriveWithFirmware.po";
+
+const char *disk2_rom_filename = "disk2.rom";
+const char *ssc_rom_filename = "ssc.rom";
+const char *videx_rom_filename = "videx_firmware.rom";
+const char *videx_chars_filename = "videx_chars.rom";
+const char *disk_filename[2] = { NULL, NULL };
+
+// ---------------------------------------------------------------------------
+// Framebuffer: 640x432
+//   Apple 40 col / graphics: 280x192 pixels, each one drawn 2x2, at (40,24)
+//   Videx 80 col: 80x24 chars of 8x9 pixels (640x216), lines drawn twice
+// ---------------------------------------------------------------------------
+#define FB_WIDTH   640
+#define FB_HEIGHT  432
+#define FB_APPLE_X 40
+#define FB_APPLE_Y 24
+
+static uint32_t framebuffer[FB_HEIGHT][FB_WIDTH];
+
+static const uint32_t lores_palette[16] = {
+	0xFF000000, // 0 black
+	0xFFE31E60, // 1 magenta
+	0xFF604EBD, // 2 dark blue
+	0xFFFF44FD, // 3 purple
+	0xFF00A360, // 4 dark green
+	0xFF9C9C9C, // 5 grey 1
+	0xFF14CFFD, // 6 medium blue
+	0xFFD0C3FF, // 7 light blue
+	0xFF607203, // 8 brown
+	0xFFFF6A3C, // 9 orange
+	0xFF9C9C9C, // 10 grey 2
+	0xFFFFA0D0, // 11 pink
+	0xFF14F53C, // 12 light green
+	0xFFD0DD8D, // 13 yellow
+	0xFF72FFD0, // 14 aqua
+	0xFFFFFFFF  // 15 white
+};
+
+#define COLOR_BLACK  0xFF000000
+#define COLOR_WHITE  0xFFFFFFFF
+#define COLOR_VIOLET lores_palette[3]
+#define COLOR_GREEN  lores_palette[12]
+#define COLOR_BLUE   lores_palette[6]
+#define COLOR_ORANGE lores_palette[9]
+
+static uint32_t text_color = COLOR_WHITE;
+
+// ---------------------------------------------------------------------------
 
 char convert_ascii(char _key, bool ctrl, bool shift) {
 
 	uint8_t key = (uint8_t)_key;
-	printf("%x\n", key);
+	(void)shift;
 
-	// set key position similar to apple's
-	if (key == '-') key = ':';
-	else if (key == '=') key = '-';
-	else if (key >= 0x61 && key <= 0x7a) key -= 0x20;
-	//
-
-	if (shift) key = (key & 0x10) ? key - 0x10 : key + 0x10;
+	// the Apple ][+ keyboard only has upper case letters
+	if (key >= 0x61 && key <= 0x7a) key -= 0x20;
 
 	if (ctrl && (key >= 0x40 && key <= 0x5F))  key -= 0x40;
-	//if (ctrl && (key >= 0x60 && key <= 0x7F))  key -= 0x60;
 
-
-	return (key & 0x7f) | ((key & 0x80) ^ 0x80);
+	return (char)((key & 0x7f) | 0x80);
 }
 
-void display_bit_80col(SDL_Renderer* renderer, int x, int y, unsigned char b, int bit_y, int mode) {
-
-
-	// appleii
-	int bit_x = 0;
-
-	int HEIGHT_MULTIPLIER = 1;
-	if (mode == 0)
-		HEIGHT_MULTIPLIER = ZX80_WINDOW_MULTIPLIER;
-	else if (mode == 1)
-		HEIGHT_MULTIPLIER = ZX80_WINDOW_MULTIPLIER / 2;
-	else if (mode == 2) {
-		HEIGHT_MULTIPLIER = ZX80_WINDOW_MULTIPLIER / 2;
-
-	}
-
-	for (bit_x = 0; bit_x < 8; bit_x++) {
-
-		if (
-			((b & 0xFF) << bit_x) & 0x80
-			) {
-			SDL_Rect r;
-			//r.x = ((x * 8 * ZX80_WINDOW_MULTIPLIER) + (bit_x * ZX80_WINDOW_MULTIPLIER)) + ZX80_BORDER;
-			//r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDER;
-			r.x = ((x * 8 * ZX80_WINDOW_MULTIPLIER80) + ((bit_x)* ZX80_WINDOW_MULTIPLIER80)) + ZX80_BORDER80;
-			//r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDER80;
-			r.y = (y * 9 * HEIGHT_MULTIPLIER + bit_y * HEIGHT_MULTIPLIER) + ZX80_BORDER80;
-			r.w = ZX80_WINDOW_MULTIPLIER80;
-			r.h = HEIGHT_MULTIPLIER;
-			SDL_RenderFillRect(renderer, &r);
-		}
-	}
-
+static void put_key(uint8_t key) {
+	lastchar = key | 0x80;
 }
 
-void display_bit_ii(SDL_Renderer* renderer, int x, int y, unsigned char b, int bit_y) {
-
-
-	// appleii
-	int bit_x = 0;
-	for (bit_x = 1; bit_x < 8; bit_x++) {
-		if (
-			((b & 0xFF) << bit_x) & 0x80
-			) {
-			SDL_Rect r;
-			//r.x = ((x * 8 * ZX80_WINDOW_MULTIPLIER) + (bit_x * ZX80_WINDOW_MULTIPLIER)) + ZX80_BORDER;
-			//r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDER;
-			r.x = ((x * 7 * ZX80_WINDOW_MULTIPLIER) + ((bit_x - 1) * ZX80_WINDOW_MULTIPLIER)) + ZX80_BORDERX40 * ZX80_WINDOW_MULTIPLIER;
-			r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDERY40 * ZX80_WINDOW_MULTIPLIER;
-			r.w = ZX80_WINDOW_MULTIPLIER;
-			r.h = ZX80_WINDOW_MULTIPLIER;
-			SDL_RenderFillRect(renderer, &r);
-		}
-	}
-
+// Apple pixel (2x2)
+static inline void plot(int x, int y, uint32_t color) {
+	uint32_t *p = &framebuffer[FB_APPLE_Y + y * 2][FB_APPLE_X + x * 2];
+	p[0] = color; p[1] = color;
+	p += FB_WIDTH;
+	p[0] = color; p[1] = color;
 }
 
-
-void display_bit_iie(SDL_Renderer* renderer, int x, int y, unsigned char b, int bit_y) {
-
-
-	//appleiie
-	int bit_x = 0;
-	for (bit_x = 7; bit_x > 0; bit_x--) {
-		if (
-			((b & 0xFF) << bit_x) & 0x80
-			) {
-			SDL_Rect r;
-			//r.x = ((x * 8 * ZX80_WINDOW_MULTIPLIER) + (bit_x * ZX80_WINDOW_MULTIPLIER)) + ZX80_BORDER;
-			//r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDER;
-			r.x = ((x * 7 * ZX80_WINDOW_MULTIPLIER) + ((8 - bit_x) * ZX80_WINDOW_MULTIPLIER)) + ZX80_BORDERX40;
-			r.y = (y * 8 * ZX80_WINDOW_MULTIPLIER + bit_y * ZX80_WINDOW_MULTIPLIER) + ZX80_BORDERY40;
-			r.w = ZX80_WINDOW_MULTIPLIER;
-			r.h = ZX80_WINDOW_MULTIPLIER;
-			SDL_RenderFillRect(renderer, &r);
-		}
+// 80 column char line (8 pixels at 1x2)
+void display_bit_80col(int x, int y, unsigned char b, int bit_y) {
+	int py = (y * 9 + bit_y) * 2;
+	if (py >= FB_HEIGHT) return;
+	uint32_t *p = &framebuffer[py][x * 8];
+	for (int bit_x = 0; bit_x < 8; bit_x++) {
+		uint32_t c = (b & (0x80 >> bit_x)) ? text_color : COLOR_BLACK;
+		p[bit_x] = c;
+		p[bit_x + FB_WIDTH] = c;
 	}
 }
 
+// 40 column char line (7 Apple pixels)
+void display_bit_ii(int x, int y, unsigned char b, int bit_y) {
+	for (int bit_x = 0; bit_x < 7; bit_x++) {
+		uint32_t c = (b & (0x40 >> bit_x)) ? text_color : COLOR_BLACK;
+		plot(x * 7 + bit_x, y * 8 + bit_y, c);
+	}
+}
 
 /* We do this in the 6502 loop instead. Provide a dummy for the device models */
 void recalc_interrupts(void)
 {
 }
 
-static void int_set(int src)
-{
-	live_irq |= (1 << src);
-}
-
-static void int_clear(int src)
-{
-	live_irq &= ~(1 << src);
-}
-
-
-uint8_t mmio_read_6502(uint16_t addr)
-{
-	if (trace & TRACE_IO)
-		fprintf(stderr, "read %02x\n", addr);
-	//if (addr >= 0x60 && addr <= 0x6F)
-	//	return via_read(via, addr & 0x0F);
-
-	if (addr >= 0xD000 && addr < 0xE000) {
-		//uint8_t val = m6821_read(pia, addr & 0x0F);
-		//printf("R: %04X = %c (%02X)\n", addr, val, val);
-		//return val;
-	}
-
-	if (trace & TRACE_UNK)
-		fprintf(stderr, "Unknown read from port %04X\n", addr);
-	return 0xFF;
-}
-
-void mmio_write_6502(uint16_t addr, uint8_t val)
-{
-	if (trace & TRACE_IO)
-		fprintf(stderr, "write %02x <- %02x\n", addr, val);
-	//	else if (addr >= 0x60 && addr <= 0x6F)
-	//		via_write(via, addr & 0x0F, val);
-
-	if (addr >= 0xD000 && addr < 0xE000) {
-		//printf("W: %04X = %c (%02X)\n", addr, val, val);
-		//m6821_write(pia, addr & 0x0F, val);
-	}
-
-	else if (addr == 0x00) {
-		//printf("trace set to %d\n", val);
-		//trace = val;
-		if (trace & TRACE_CPU)
-			log_6502 = 1;
-		else
-			log_6502 = 0;
-	}
-	else if (trace & TRACE_UNK)
-		fprintf(stderr, "Unknown write to port %04X of %02X\n", addr, val);
-}
-
-
-
 void reset_DEV_sel_slots() {
-	DEV_SEL_SLOTS[0] = false;
-	DEV_SEL_SLOTS[1] = false;
-	DEV_SEL_SLOTS[2] = false;
-	DEV_SEL_SLOTS[3] = false;
-	DEV_SEL_SLOTS[4] = false;
-	DEV_SEL_SLOTS[5] = false;
-	DEV_SEL_SLOTS[6] = false;
-	DEV_SEL_SLOTS[7] = false;
+	for (int i = 0; i < 8; i++) DEV_SEL_SLOTS[i] = false;
 }
 
+// $C080-$C0FF: DEVSEL of slots 0-7
 void set_dev_sel_slots(uint16_t addr) {
 
 	if ((addr >> 7) & 1) {
-		switch ((addr >> 4) & 0b111) {
-		case 0:
-			DEV_SEL_SLOTS[0] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [0]\n");
-			break;
-		case 1:
-			DEV_SEL_SLOTS[1] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [1]\n");
-			break;
-		case 2:
-			DEV_SEL_SLOTS[2] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [2]\n");
-			break;
-		case 3:
-			DEV_SEL_SLOTS[3] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [3]\n");
-			break;
-		case 4:
-			DEV_SEL_SLOTS[4] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [4]\n");
-			break;
-		case 5:
-			DEV_SEL_SLOTS[5] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [5]\n");
-			break;
-		case 6:
-			DEV_SEL_SLOTS[6] = true;
-			//board_prodos_read(addr, IO_SEL_SLOTS[drive_slot],DEV_SEL_SLOTS[drive_slot]);
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [6]\n");
-			break;
-		case 7:
-			DEV_SEL_SLOTS[7] = true;
-			if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [7]\n");
-			break;
-		}
+		int slot = (addr >> 4) & 0b111;
+		DEV_SEL_SLOTS[slot] = true;
+		if (trace & TRACE_SLOT) fprintf(stderr, "DEV_SEL_SLOTS [%d]\n", slot);
 	}
 }
-
-
 
 void reset_io_sel_slots() {
-	IO_SEL_SLOTS[0] = false;
-	IO_SEL_SLOTS[1] = false;
-	IO_SEL_SLOTS[2] = false;
-	IO_SEL_SLOTS[3] = false;
-	IO_SEL_SLOTS[4] = false;
-	IO_SEL_SLOTS[5] = false;
-	IO_SEL_SLOTS[6] = false;
-	IO_SEL_SLOTS[7] = false;
+	for (int i = 0; i < 8; i++) IO_SEL_SLOTS[i] = false;
 }
 
-
-
-
+// $C000-$C7FF: IO_SEL_SLOTS[0] = internal I/O ($C000-$C0FF), [1..7] = slot ROMs $Cn00-$CnFF
 void set_io_sel_slots(uint16_t addr) {
 
-	switch ((addr >> 8) & 0b111) {
-	case 0:
-		IO_SEL_SLOTS[0] = true;
+	int slot = (addr >> 8) & 0b111;
+	IO_SEL_SLOTS[slot] = true;
+	if (slot == 0)
 		set_dev_sel_slots(addr);
-
-		//if (addr == 0xc058 || addr == 0xc059)
-		//	printf("VIDEX MODE [!] %04X\n", addr);
-
-		//if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [%04X]\n", addr);
-		break;
-	case 1:
-		IO_SEL_SLOTS[1] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [1]\n");
-		break;
-	case 2:
-		IO_SEL_SLOTS[2] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [2]\n");
-		break;
-	case 3:
-		IO_SEL_SLOTS[3] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [3]\n");
-		break;
-	case 4:
-		IO_SEL_SLOTS[4] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [4]\n");
-		break;
-	case 5:
-		IO_SEL_SLOTS[5] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [5]\n");
-		break;
-	case 6:
-		IO_SEL_SLOTS[6] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [6]\n");
-		break;
-	case 7:
-		IO_SEL_SLOTS[7] = true;
-		if (trace & TRACE_SLOT) fprintf(stderr, "IO_SEL_SLOTS [7]\n");
-		break;
-	}
-
-
+	else if (trace & TRACE_SLOT)
+		fprintf(stderr, "IO_SEL_SLOTS [%d]\n", slot);
 }
 
+// ---------------------------------------------------------------------------
+// Video scanner / floating bus
+// ---------------------------------------------------------------------------
+static uint16_t text_address(int row, int col, bool page2) {
+	return (uint16_t)((page2 ? 0x800 : 0x400) + 0x80 * (row % 8) + 0x28 * (row / 8) + col);
+}
 
+static uint16_t hires_address(int line, int col, bool page2) {
+	return (uint16_t)((page2 ? 0x4000 : 0x2000) + 0x400 * (line % 8) + 0x80 * ((line / 8) % 8) + 0x28 * (line / 64) + col);
+}
+
+// value read from an empty I/O location: the byte the video scanner is fetching
+uint8_t floating_bus() {
+	uint64_t c = getclockticks() % CYCLES_PER_FRAME;
+	int line = (int)(c / CYCLES_PER_LINE);
+	int h = (int)(c % CYCLES_PER_LINE) - 25;
+	if (h < 0) h = 0;
+	if (h > 39) h = 39;
+	if (line >= 192) line = line % 64 + 128; // vertical blanking: the scanner keeps counting
+	bool graphics_hires = !text_mode && hires_mode && !(mix_mode && line >= 160);
+	uint16_t a = graphics_hires ? hires_address(line, h, video_page2) : text_address(line / 8, h, video_page2);
+	return ram[a];
+}
+
+// ---------------------------------------------------------------------------
+// Internal I/O $C000-$C07F (reads and writes do the same thing on the soft switches)
+// ---------------------------------------------------------------------------
+uint8_t apple_io(uint16_t addr, bool write, uint8_t val) {
+	(void)val;
+	uint8_t r = floating_bus();
+
+	switch ((addr >> 4) & 0x07) {
+	case 0x0: // $C000 keyboard
+		r = lastchar;
+		break;
+	case 0x1: // $C010 clear keyboard strobe
+		lastchar &= 0x7F;
+		r = (r & 0x7F) | (lastchar & 0x80);
+		break;
+	case 0x2: // $C020 cassette output
+		break;
+	case 0x3: // $C030 speaker
+		audio.speaker_toggle(getclockticks());
+		break;
+	case 0x4: // $C040 utility strobe
+		break;
+	case 0x5: // $C050-$C05F soft switches / annunciators
+		switch (addr & 0x0F) {
+		case 0x0: text_mode = false; break;
+		case 0x1: text_mode = true; break;
+		case 0x2: mix_mode = false; break;
+		case 0x3: mix_mode = true; break;
+		case 0x4: video_page2 = false; break;
+		case 0x5: video_page2 = true; break;
+		case 0x6: hires_mode = false; break;
+		case 0x7: hires_mode = true; break;
+		default: {
+			int an = ((addr & 0x0F) - 8) >> 1;
+			annunciator[an] = (addr & 1) != 0;
+			// Videx soft video switch is driven by AN0 ($C058 = 40 col / $C059 = 80 col)
+			if (an == 0 && card_videx) card_videx_80col = annunciator[0];
+			break;
+		}
+		}
+		break;
+	case 0x6: { // $C060-$C06F cassette in / buttons / paddles
+		int n = addr & 0x07;
+		r &= 0x7F;
+		switch (n) {
+		case 0x0: // cassette input
+			break;
+		case 0x1: case 0x2:
+			if (button[n - 1]) r |= 0x80;
+			break;
+		case 0x3: // button 2 / shift key mod (low when shift is pressed)
+			if (button[2] || !shift) r |= 0x80;
+			break;
+		default: { // $C064-$C067 paddles
+			int p = n - 4;
+			if (getclockticks() - paddle_trigger < (uint64_t)paddle[p] * 11) r |= 0x80;
+			break;
+		}
+		}
+		break;
+	}
+	case 0x7: // $C070 paddle trigger
+		paddle_trigger = getclockticks();
+		break;
+	}
+	(void)write;
+	return r;
+}
+
+// ---------------------------------------------------------------------------
+// Bus
+// ---------------------------------------------------------------------------
 uint8_t read6502(uint16_t addr)
 {
 	uint8_t r = 0;
+
+	if (addr < 0xC000)
+		return ram[addr];
 
 	IOSLOTS = false;
 	F12_15 = false;
 
 	reset_io_sel_slots();
 	reset_DEV_sel_slots();
-	//if (addr >> 8 == iopage)
-	/*
-	if (addr >= 0xD000 && addr < 0xE000) {
-		return mmio_read_6502(addr);
-	}
 
-	r = do_6502_read(addr);
-	*/
+	switch ((addr >> 11) & 0b111) {
+	case 0: //ioslots 0xC000-C7FFF
+		F12_15 = true;
+		set_io_sel_slots(addr);
+		r = floating_bus();
 
-	//if (addr == 0xc058 || addr == 0xc059)
-	//	printf("VIDEX MODE [R] %04X\n", addr);
-
-	//INH = saturncard.ROMCE;
-	//INH = saturncard.INH(addr, true);
-
-	if (((addr >> 14) & 0b11) == 0b11) {
-
-		switch ((addr >> 11) & 0b111) {
-		case 0: //ioslots 0xC000-C7FFF
-			F12_15 = true;
-			set_io_sel_slots(addr);
-
-			//IOSEL
-
-			// IOSEL (0xC300-C3FFF - slot 3)
-			if (card_videx && IO_SEL_SLOTS[videx_slot]) {
-				r = videxcard.getRomIoSel(addr & 0x1FF);
-				card_videx_mem_on = true;
-			}
-
-			//DEVSEL
-
-			// DEVSEL (0xC080-C08F - slot 0)
-			if (card_saturn && DEV_SEL_SLOTS[saturn_slot]) saturncard.swap_bank(addr, ram);
-
-			// DEVSEL (0xC0B0-C0BF - slot 3)
-			if (card_videx && DEV_SEL_SLOTS[videx_slot]) r = videxcard.getC0SLOTX(addr);
-
-			// IOSEL (0xC700-C7FF - slot 7)
-			// DEVSEL (0xC0F0-C0FF - slot 7)
-			if (card_prodos && (IO_SEL_SLOTS[drive_slot] || DEV_SEL_SLOTS[drive_slot])) r = prodoscard.read(addr, IO_SEL_SLOTS[drive_slot], DEV_SEL_SLOTS[drive_slot]);
-
-			// IOSEL (0xC000-C0FF - H12-15)
-			if (IO_SEL_SLOTS[0] == true && ((addr >> 7) & 1) == 0) {
-
-				if (addr == 0xc063)
-					r = 255;
-
-				if ((((addr >> 4) & 0b111) == 0x0) && (lastchar != 0)) {
-					r = lastchar;
-					//return r;
-				}
-				else if (((addr >> 4) & 0b111) == 0x1) {
-					lastchar = 0;
-					//return 0;
-				}
-				else if (((addr >> 4) & 0b111) == 0x4) {
-					fprintf(stderr, "IO_SEL_SLOTS [%04X]\n", addr);
-					//return 0;
-				}
-				else if (((addr >> 4) & 0b111) == 0x5) {
-
-					switch ((addr >> 1) & 0b111) {
-					case 0: {
-						text_mode = (addr & 0b1);
-						break;
-					}
-					case 1: {
-						mix_mode = (addr & 0b1);
-						break;
-					}
-					case 2: {
-						video_page2 = (addr & 0b1);
-						break;
-					}
-					case 3: {
-						hires_mode = (addr & 0b1);
-						break;
-					}
-					}
-
-					//return 0;
-				}
-			}
-			break;
-		case 1:// !I/O_STB 0xC800-CFFFF
-			IOSLOTS = true;
-
-			// !I/O_STB (0xC800-CFFF)
-			if (card_videx && ((addr >> 9) & 0b11) == 0b11) card_videx_mem_on = false;
-			if (card_videx && card_videx_mem_on) {
-				if (addr >= 0xC800 && addr <= 0xCFFF) {
-					r = videxcard.getSLOTC8XX(addr & 0x7ff);   // 0x0800 at CC00-CDFF in 4 banks of 0x1FF				
-					//printf("SLOTC8XX I/O STB [R] %04X = %02X\n", addr, r);
-				}
-			}
-
-			break;
-		case 2: // 0xD000
-		case 3: // 0xD800
-		case 4: // 0xE000
-		case 5: // 0xE800
-		case 6: // 0xF000
-		case 7: // 0xF800
+		// IOSEL (0xC000-C07F - internal I/O)
+		if (IO_SEL_SLOTS[0] && ((addr >> 7) & 1) == 0) {
+			r = apple_io(addr, false, 0);
 			break;
 		}
 
-		if (addr >= 0xD000 && addr <= 0xFFFF) {
-			if (card_saturn) INH = saturncard.INH(addr, true);
-			if (INH) {	// READ ROM FROM COMPUTER ROM
-				r = rom[addr];
-				if (trace & TRACE_ROM)
-					fprintf(stderr, "ROM [R] %04X = %02X\n", addr, r);
-			}
-			else if (card_saturn) {		// READ ROM FROM SATURN MEM
-				r = saturncard.mem_read(addr);
-				//if (trace & TRACE_ROM)
-				//fprintf(stderr, "SATURN RAM [R]: %04X = %02X %c\n", addr, r, r);
-			}
+		//IOSEL
 
+		// IOSEL (0xC200-C2FF - slot 2)
+		if (card_ssc && IO_SEL_SLOTS[ssc_slot]) {
+			r = ssccard.getRomIoSel(addr);
+			c8_slot = ssc_slot;
 		}
-	}
-	else {
-		r = ram[addr];
+
+		// IOSEL (0xC300-C3FFF - slot 3)
+		if (card_videx && IO_SEL_SLOTS[videx_slot]) {
+			r = videxcard.getRomIoSel(addr & 0x1FF);
+			card_videx_mem_on = true;
+			c8_slot = videx_slot;
+		}
+
+		// IOSEL (0xC500-C5FF - slot 5 or 4)
+		if (card_mockingboard && IO_SEL_SLOTS[mockingboard_slot]) r = mockingboardcard.read(addr, getclockticks());
+
+		// IOSEL (0xC600-C6FF - slot 6)
+		if (card_diskii && IO_SEL_SLOTS[diskii_slot]) r = diskiicard.getRomIoSel(addr);
+
+		//DEVSEL
+
+		// DEVSEL (0xC080-C08F - slot 0)
+		if (card_saturn && DEV_SEL_SLOTS[saturn_slot]) saturncard.swap_bank(addr, ram);
+
+		// DEVSEL (0xC0A0-C0AF - slot 2)
+		if (card_ssc && DEV_SEL_SLOTS[ssc_slot]) r = ssccard.read(addr);
+
+		// DEVSEL (0xC0B0-C0BF - slot 3)
+		if (card_videx && DEV_SEL_SLOTS[videx_slot]) r = videxcard.getC0SLOTX(addr);
+
+		// DEVSEL (0xC0E0-C0EF - slot 6)
+		if (card_diskii && DEV_SEL_SLOTS[diskii_slot]) {
+			uint8_t v = diskiicard.io(addr, false, 0, getclockticks());
+			if (!(addr & 1)) r = v;
+		}
+
+		// IOSEL (0xC700-C7FF - slot 7)
+		// DEVSEL (0xC0F0-C0FF - slot 7)
+		if (card_prodos && (IO_SEL_SLOTS[drive_slot] || DEV_SEL_SLOTS[drive_slot])) r = prodoscard.read(addr, IO_SEL_SLOTS[drive_slot], DEV_SEL_SLOTS[drive_slot]);
+
+		break;
+
+	case 1:// !I/O_STB 0xC800-CFFFF
+		IOSLOTS = true;
+		r = floating_bus();
+
+		// !I/O_STB (0xC800-CFFF)
+		if (c8_slot == ssc_slot && card_ssc) {
+			r = ssccard.getSLOTC8XX(addr);
+		}
+		else if (c8_slot == videx_slot && card_videx && card_videx_mem_on) {
+			if (addr <= 0xCDFF)
+				r = videxcard.getSLOTC8XX(addr & 0x7ff);   // 0x0800 at CC00-CDFF in 4 banks of 0x1FF
+		}
+
+		// any access to $CFFF releases the expansion ROM space
+		if (addr == 0xCFFF) {
+			c8_slot = -1;
+			card_videx_mem_on = false;
+		}
+		break;
+
+	default: // 0xD000-0xFFFF
+		if (card_saturn) INH = saturncard.INH(addr, true);
+		if (INH) {	// READ ROM FROM COMPUTER ROM
+			r = rom[addr];
+			if (trace & TRACE_ROM)
+				fprintf(stderr, "ROM [R] %04X = %02X\n", addr, r);
+		}
+		else if (card_saturn) {		// READ ROM FROM SATURN MEM
+			r = saturncard.mem_read(addr);
+		}
+		break;
 	}
 	return r;
 }
 
-
-
-
-
 uint8_t read6502_debug(uint16_t addr)
 {
-	uint8_t ret = read6502(addr);
-	return ret;
+	if (addr < 0xC000 || addr >= 0xD000) return read6502(addr);
+	return 0xFF; // don't trigger I/O
 }
-
 
 void write6502(uint16_t addr, uint8_t val)
 {
+	if (addr < 0xC000) {
+		if (trace & TRACE_RAM) {
+			if (addr > 0x0400 && addr < 0x0c00)
+				fprintf(stderr, "RAM [W]: %04X = %02X %c\n", addr, val, val);
+		}
+		ram[addr] = val;
+		return;
+	}
+
 	reset_io_sel_slots();
 	reset_DEV_sel_slots();
 
-	// Write at 0xC058 or 0xC059 
-	if (card_videx && (addr == 0xc058 || addr == 0xc059)) {
-		//printf("VIDEX MODE[W] %04X = %02X\n", addr, val);
-		card_videx_80col = (addr == 0xc059);
-	}
+	switch ((addr >> 11) & 0b111) { // C00X-FFFX
+	case 0: //ioslots 0xC000-C7FF
+		F12_15 = true;
+		set_io_sel_slots(addr);
 
-	//INH = saturncard.ROMCE;
-	//INH = saturncard.INH(addr, false);
-
-	if (((addr >> 14) & 0b11) == 0b11) {// C0XX-FFFF
-
-		switch ((addr >> 11) & 0b111) { // C00X-FFFX
-		case 0: //ioslots 0xC000-C7FF
-			F12_15 = true;
-			set_io_sel_slots(addr);
-
-			// IOSEL 
-
-			// IOSEL (0xC300-C3FFF - slot 3)
-			if (card_videx && IO_SEL_SLOTS[videx_slot]) {
-				//printf("VIDEX I/O [W] %04X = %02X\n", addr, val);
-				card_videx_mem_on = true;
-			}
-
-			// DEVSEL 
-
-			// DEVSEL (0xC080-C08F - slot 0)
-			if (card_saturn && DEV_SEL_SLOTS[saturn_slot]) saturncard.swap_bank(addr, ram);
-
-			// DEVSEL (0xC0B0-C0BF - slot 3)
-			if (card_videx && DEV_SEL_SLOTS[videx_slot])  videxcard.putC0SLOTX(addr, val);
-
-			// IOSEL (0xC700-C7FF - slot 7)
-			// DEVSEL (0xC0F0-C0FF - slot 7)
-			if (card_prodos && (IO_SEL_SLOTS[drive_slot] || DEV_SEL_SLOTS[drive_slot])) prodoscard.write(addr, val, IO_SEL_SLOTS[drive_slot], DEV_SEL_SLOTS[drive_slot]);
-
-			break;
-		case 1:// !I/O_STB 0xC800-CFFFF
-
-			// !I/O_STB (0xC800-CFFF)
-			if (card_videx && ((addr >> 9) & 0b11) == 0b11) card_videx_mem_on = false;
-			if (card_videx && card_videx_mem_on) {
-				if (addr >= 0xC800 && addr <= 0xCDFF) {
-					videxcard.putSLOTC8XX(addr - 0xC800, val);   // 0x0800 at CC00-CDFF in 4 banks of 0x1FF				
-					//printf("SLOTC8XX I/O STB [W] %04X = %02X\n", addr, val);
-				}
-			}
-			break;
-		case 2: // 0xD000
-		case 3: // 0xD800
-		case 4: // 0xE000
-		case 5: // 0xE800
-		case 6: // 0xF000
-		case 7: // 0xF800
+		// (0xC000-C07F - internal I/O)
+		if (IO_SEL_SLOTS[0] && ((addr >> 7) & 1) == 0) {
+			apple_io(addr, true, val);
 			break;
 		}
 
-		if (card_saturn && addr >= 0xD000 && addr <= 0xFFFF) {
+		// IOSEL
+
+		// IOSEL (0xC200-C2FF - slot 2)
+		if (card_ssc && IO_SEL_SLOTS[ssc_slot]) c8_slot = ssc_slot;
+
+		// IOSEL (0xC300-C3FFF - slot 3)
+		if (card_videx && IO_SEL_SLOTS[videx_slot]) {
+			card_videx_mem_on = true;
+			c8_slot = videx_slot;
+		}
+
+		// IOSEL (0xC400-C4FF - slot 4): any write switches between the 6502 and the Z80
+		if (card_z80softcard && IO_SEL_SLOTS[z80softcard_slot]) {
+			z80card.toggle();
+			halt6502 = z80card.is_active();
+		}
+
+		// IOSEL (0xC500-C5FF - slot 5 or 4)
+		if (card_mockingboard && IO_SEL_SLOTS[mockingboard_slot]) mockingboardcard.write(addr, val, getclockticks());
+
+		// DEVSEL
+
+		// DEVSEL (0xC080-C08F - slot 0)
+		if (card_saturn && DEV_SEL_SLOTS[saturn_slot]) saturncard.swap_bank(addr, ram);
+
+		// DEVSEL (0xC0A0-C0AF - slot 2)
+		if (card_ssc && DEV_SEL_SLOTS[ssc_slot]) ssccard.write(addr, val);
+
+		// DEVSEL (0xC0B0-C0BF - slot 3)
+		if (card_videx && DEV_SEL_SLOTS[videx_slot])  videxcard.putC0SLOTX(addr, val);
+
+		// DEVSEL (0xC0E0-C0EF - slot 6)
+		if (card_diskii && DEV_SEL_SLOTS[diskii_slot]) diskiicard.io(addr, true, val, getclockticks());
+
+		// IOSEL (0xC700-C7FF - slot 7)
+		// DEVSEL (0xC0F0-C0FF - slot 7)
+		if (card_prodos && (IO_SEL_SLOTS[drive_slot] || DEV_SEL_SLOTS[drive_slot])) prodoscard.write(addr, val, IO_SEL_SLOTS[drive_slot], DEV_SEL_SLOTS[drive_slot]);
+
+		break;
+	case 1:// !I/O_STB 0xC800-CFFFF
+
+		// !I/O_STB (0xC800-CFFF)
+		if (c8_slot == videx_slot && card_videx && card_videx_mem_on) {
+			if (addr >= 0xC800 && addr <= 0xCDFF) {
+				videxcard.putSLOTC8XX(addr - 0xC800, val);   // 0x0800 at CC00-CDFF in 4 banks of 0x1FF
+			}
+		}
+
+		if (addr == 0xCFFF) {
+			c8_slot = -1;
+			card_videx_mem_on = false;
+		}
+		break;
+
+	default: // 0xD000-0xFFFF
+		if (card_saturn) {
 			INH = saturncard.INH(addr, false);
 			if (!INH) {	// WRITE ROM TO SATURN MEM
 				saturncard.mem_write(addr, val);
-				//fprintf(stderr, "SATURN RAM [W]: %04X = %02X %c\n", addr, val, val);
 			}
 		}
+		break;
 	}
-	else {
-		if (trace & TRACE_RAM) {
-			if (addr > 0x0400 && addr < 0x0c00)
-				//fprintf(stderr, "RAM [W]: %04X = %02X\n", addr, val);
-				fprintf(stderr, "RAM [W]: %04X = %02X %c\n", addr, val, val);
-		}
-
-		/*
-		if (addr >= 0x400 && addr <= 0x7FF)
-			if (addr >= 0x7d5 && addr <= 0x7d9)
-				fprintf(stderr, "[V ??] %4x %2x %c %c\n", addr, val, val, val - 0x80);
-			else
-				fprintf(stderr, "[V] %4x %2x %c %c\n", addr, val, val, val - 0x80);
-				*/
-				//reset();
-
-			//if (addr >= 0x800 && addr <= 0x9FF)
-				//	fprintf(stderr, "%c", val);
-
-		ram[addr] = val;
-	}
-	//}
 }
 
-static void poll_irq_event(void) {
-	int_clear(IRQ_PIA);
-}
-
+// called after every 6502 instruction
 static void irqnotify(void)
 {
-	if (live_irq)
+	bool irq = false;
+	if (card_mockingboard && mockingboardcard.irq_pending(getclockticks())) irq = true;
+	if (card_ssc && ssccard.irq_pending()) irq = true;
+	if (irq)
 		irq6502();
 }
 
-void draw_text(SDL_Renderer* renderer, bool normal_video, int ka, int x, int y, int bit_y) {
-
-	SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-
-#if VIDEO_ROM == 0
-	if (normal_video)
-		display_bit_ii(renderer, x, y, video_rom[ka], bit_y);
-	else // inverse
-		display_bit_ii(renderer, x, y, ~video_rom[ka], bit_y);
-#elif VIDEO_ROM == 1
-	if (normal_video)
-		display_bit_iie(renderer, x, y, ~video_rom[ka], bit_y);
-	else // inverse
-		display_bit_iie(renderer, x, y, video_rom[ka], bit_y);
-#endif
-}
-
-
-void draw_gr(SDL_Renderer* renderer, int keymap_code, int x, int y, int bit_y) {
-	if (keymap_code == 0)
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-	else if (keymap_code == 0x1 || (keymap_code >> 4) == 0x1)
-		SDL_SetRenderDrawColor(renderer, 227, 30, 96, 255);
-	else if (keymap_code == 0x2 || (keymap_code >> 4) == 0x2)
-		SDL_SetRenderDrawColor(renderer, 96, 78, 189, 255);
-	else if (keymap_code == 0x3 || (keymap_code >> 4) == 0x3)
-		SDL_SetRenderDrawColor(renderer, 255, 68, 253, 255);
-	else if (keymap_code == 0x4 || (keymap_code >> 4) == 0x4)
-		SDL_SetRenderDrawColor(renderer, 0, 163, 96, 255);
-	else if (keymap_code == 0x5 || (keymap_code >> 4) == 0x5)
-		SDL_SetRenderDrawColor(renderer, 156, 156, 156, 255);
-	else if (keymap_code == 0x6 || (keymap_code >> 4) == 0x6)
-		SDL_SetRenderDrawColor(renderer, 20, 207, 253, 255);
-	else if (keymap_code == 0x7 || (keymap_code >> 4) == 0x7)
-		SDL_SetRenderDrawColor(renderer, 208, 195, 255, 255);
-	else if (keymap_code == 0x8 || (keymap_code >> 4) == 0x8)
-		SDL_SetRenderDrawColor(renderer, 96, 114, 3, 255);
-	else if (keymap_code == 0x9 || (keymap_code >> 4) == 0x9)
-		SDL_SetRenderDrawColor(renderer, 255, 106, 60, 255);
-	else if (keymap_code == 0xA || (keymap_code >> 4) == 0xA)
-		SDL_SetRenderDrawColor(renderer, 156, 156, 156, 255);
-	else if (keymap_code == 0xB || (keymap_code >> 4) == 0xB)
-		SDL_SetRenderDrawColor(renderer, 255, 160, 208, 255);
-	else if (keymap_code == 0xC || (keymap_code >> 4) == 0xC)
-		SDL_SetRenderDrawColor(renderer, 20, 245, 60, 255);
-	else if (keymap_code == 0xD || (keymap_code >> 4) == 0xD)
-		SDL_SetRenderDrawColor(renderer, 208, 221, 141, 255);
-	else if (keymap_code == 0xE || (keymap_code >> 4) == 0xE)
-		SDL_SetRenderDrawColor(renderer, 114, 255, 208, 255);
-	else if (keymap_code == 0xF || (keymap_code >> 4) == 0xF)
-		SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-
-#if VIDEO_ROM == 0
-	if (
-		(bit_y < 4 && (keymap_code & 0b1111)) ||
-		(bit_y >= 4 && (keymap_code & 0b11110000))
-		)
-		display_bit_ii(renderer, x, y, 0xff, bit_y);
-#elif VIDEO_ROM == 1
-	if (
-		(bit_y < 4 && (keymap_code & 0b1111)) ||
-		(bit_y >= 4 && (keymap_code & 0b11110000))
-		)
-		display_bit_ii(renderer, x, y, 0x00, bit_y);
-#endif
-
-}
-
-
-void set_hgr_color_ct1(SDL_Renderer* renderer, uint8_t color, uint8_t G) {
-	switch (color) {
-	case 0: //00 = Black
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-		break;
-	case 1: //01 = Green or Orange
-		if (G == 0)
-			SDL_SetRenderDrawColor(renderer, 0, 163, 96, 255);
-		else
-			SDL_SetRenderDrawColor(renderer, 255, 106, 60, 255);
-		break;
-	case 2: //10 = Magenta or Blue
-		if (G == 0)
-			SDL_SetRenderDrawColor(renderer, 255, 68, 253, 255);
-		else
-			SDL_SetRenderDrawColor(renderer, 20, 207, 253, 255);
-		break;
-	case 3: //11 = White
-		SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-		break;
+// run the machine for 'cycles' 6502 cycles (the Z80 runs while it owns the bus)
+static void run_cycles(uint64_t cycles) {
+	uint64_t target = getclockticks() + cycles;
+	while (getclockticks() < target && !done) {
+		if (card_z80softcard && z80card.is_active()) {
+			halt6502 = true;
+			int c = z80card.step();
+			waitstates(c > 0 ? c : 1);
+			if (!z80card.is_active()) halt6502 = false;
+		}
+		else {
+			halt6502 = false;
+			exec6502(target - getclockticks());
+		}
 	}
 }
 
-
-void set_hgr_color_ct2(SDL_Renderer* renderer, uint8_t color, uint8_t G) {
-	switch (color) {
-	case 0: //00 = Black
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-		break;
-	case 1: //01 = Magenta or Blue
-		if (G == 0)
-			SDL_SetRenderDrawColor(renderer, 255, 68, 253, 255);
-		else
-			SDL_SetRenderDrawColor(renderer, 20, 207, 253, 255);
-
-		break;
-	case 2: //10 = Green or Orange
-		if (G == 0)
-			SDL_SetRenderDrawColor(renderer, 0, 163, 96, 255);
-		else
-			SDL_SetRenderDrawColor(renderer, 255, 106, 60, 255);
-		break;
-	case 3: //11 = White
-		SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-		break;
+// ---------------------------------------------------------------------------
+// Video rendering
+// ---------------------------------------------------------------------------
+void draw_text(int row, bool page2, bool flash_on) {
+	for (int col = 0; col < 40; col++) {
+		uint8_t code = ram[text_address(row, col, page2)];
+		bool inverse = code < 0x40 || (code < 0x80 && flash_on);
+		for (int line = 0; line < 8; line++) {
+			uint8_t bits = video_rom[code * 8 + line];
+			display_bit_ii(col, row, inverse ? (uint8_t)~bits : bits, line);
+		}
 	}
 }
 
-int init_rom(char* filename) {
-	//printf("The filename to load is: %s\n", filename);
+void draw_gr(int row, bool page2) {
+	for (int col = 0; col < 40; col++) {
+		uint8_t code = ram[text_address(row, col, page2)];
+		uint32_t top = lores_palette[code & 0x0F];
+		uint32_t bottom = lores_palette[code >> 4];
+		if (monochrome) {
+			top = (code & 0x0F) ? text_color : COLOR_BLACK;
+			bottom = (code >> 4) ? text_color : COLOR_BLACK;
+		}
+		for (int line = 0; line < 8; line++)
+			for (int x = 0; x < 7; x++)
+				plot(col * 7 + x, row * 8 + line, line < 4 ? top : bottom);
+	}
+}
+
+void draw_hgr_line(int line, bool page2) {
+	uint8_t bits[282];
+	uint8_t pal[280];
+	bits[0] = bits[281] = 0;
+	for (int col = 0; col < 40; col++) {
+		uint8_t b = ram[hires_address(line, col, page2)];
+		for (int i = 0; i < 7; i++) {
+			bits[1 + col * 7 + i] = (b >> i) & 1;
+			pal[col * 7 + i] = b >> 7;
+		}
+	}
+
+	for (int x = 0; x < 280; x++) {
+		uint32_t c = COLOR_BLACK;
+		uint8_t on = bits[x + 1];
+		uint8_t left = bits[x], right = bits[x + 2];
+		if (monochrome) {
+			c = on ? text_color : COLOR_BLACK;
+		}
+		else if (on) {
+			if (left || right) c = COLOR_WHITE;
+			else if (x & 1) c = pal[x] ? COLOR_ORANGE : COLOR_GREEN;
+			else c = pal[x] ? COLOR_BLUE : COLOR_VIOLET;
+		}
+		else if (left && right) {
+			// a single black pixel between two colored ones takes their color
+			int n = x - 1;
+			if (n & 1) c = pal[n] ? COLOR_ORANGE : COLOR_GREEN;
+			else c = pal[n] ? COLOR_BLUE : COLOR_VIOLET;
+		}
+		plot(x, line, c);
+	}
+}
+
+void draw_videx(int frame) {
+	for (int i = 0; i < FB_HEIGHT; i++)
+		for (int j = 0; j < FB_WIDTH; j++)
+			framebuffer[i][j] = COLOR_BLACK;
+
+	// cursor: reg 10 bit 6 = blink, bit 5 = blink rate (or no cursor when not blinking)
+	bool cursor_visible;
+	if (videxcard.videx_blink_cursor)
+		cursor_visible = videxcard.videx_blink_mode ? ((frame >> 4) & 1) : ((frame >> 3) & 1);
+	else
+		cursor_visible = !videxcard.videx_blink_mode;
+
+	for (int crow = 0; crow < 24; crow++) {
+		for (int ccol = 0; ccol < 80; ccol++) {
+			uint8_t vkeycode = videxcard.getCSLOTXX(ccol, crow);
+			bool has_cursor = cursor_visible && videxcard.isCursorPosition(ccol, crow);
+			for (int i = 0; i < 9; i++) {
+				uint8_t video_bits = videxcard.getVideoBits(vkeycode, i);
+				if (has_cursor && videxcard.videx_upperSLOT <= i && videxcard.videx_lowerSLOT >= i)
+					video_bits = ~video_bits;
+				display_bit_80col(ccol, crow, video_bits, i);
+			}
+		}
+	}
+}
+
+// the Videx soft video switch shows the 80 column card when AN0 is on and the
+// Apple is in text mode (graphics always come from the Apple video)
+static bool videx_display() {
+	return card_videx && card_videx_80col && text_mode;
+}
+
+void render_screen(int frame) {
+	if (videx_display()) {
+		draw_videx(frame);
+		return;
+	}
+
+	for (int i = 0; i < FB_HEIGHT; i++)
+		for (int j = 0; j < FB_WIDTH; j++)
+			framebuffer[i][j] = 0xFF101010;  // border
+
+	bool flash_on = ((frame / 16) & 1) != 0;   // ~1.9 Hz
+
+	if (text_mode) {
+		for (int row = 0; row < 24; row++) draw_text(row, video_page2, flash_on);
+	}
+	else if (!hires_mode) {
+		for (int row = 0; row < 24; row++) {
+			if (mix_mode && row >= 20) draw_text(row, video_page2, flash_on);
+			else draw_gr(row, video_page2);
+		}
+	}
+	else {
+		int lines = mix_mode ? 160 : 192;
+		for (int line = 0; line < lines; line++) draw_hgr_line(line, video_page2);
+		if (mix_mode)
+			for (int row = 20; row < 24; row++) draw_text(row, video_page2, flash_on);
+	}
+}
+
+// text screen as ASCII (tests / debug)
+void dump_text_screen(FILE *f) {
+	if (videx_display()) {
+		for (int row = 0; row < 24; row++) {
+			char line[81];
+			for (int col = 0; col < 80; col++) {
+				uint8_t c = videxcard.getCSLOTXX(col, row) & 0x7F;
+				line[col] = (c >= 0x20 && c < 0x7F) ? (char)c : ' ';
+			}
+			line[80] = 0;
+			fprintf(f, "|%s|\n", line);
+		}
+		return;
+	}
+	for (int row = 0; row < 24; row++) {
+		char line[41];
+		for (int col = 0; col < 40; col++) {
+			uint8_t c = ram[text_address(row, col, video_page2)] & 0x7F;
+			if (c < 0x20) c += 0x40;
+			line[col] = (c >= 0x20 && c < 0x7F) ? (char)c : ' ';
+		}
+		line[40] = 0;
+		fprintf(f, "|%s|\n", line);
+	}
+}
+
+int save_screenshot(const char *file) {
+	SDL_Surface *s = SDL_CreateRGBSurfaceFrom(framebuffer, FB_WIDTH, FB_HEIGHT, 32, FB_WIDTH * 4,
+		0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+	if (!s) return -1;
+	int r = SDL_SaveBMP(s, file);
+	SDL_FreeSurface(s);
+	return r;
+}
+
+// ---------------------------------------------------------------------------
+
+int load_file(const char *filename, uint8_t *dest, size_t max) {
 	printf("Loading rom: %s\n", filename);
 	FILE* f = fopen(filename, "rb");
 	if (!f)
 	{
-		printf("Failed to open the file\n");
-		printf("Press any key to continue");
+		printf("Failed to open the file %s\n", filename);
 		return -1;
 	}
-
 	fseek(f, 0, SEEK_END);
 	long size = ftell(f);
 	fseek(f, 0, SEEK_SET);
-
-	char* buf = (char*)malloc(size * sizeof(char));
-
-	int res = fread(buf, size, 1, f);
-	if (res != 1)
+	if ((size_t)size > max) size = (long)max;
+	size_t res = fread(dest, 1, size, f);
+	fclose(f);
+	if (res != (size_t)size)
 	{
-		printf("Failed to read from file");
+		printf("Failed to read from file %s\n", filename);
 		return -1;
 	}
-	memcpy(&rom[0x0000], buf, size);
+	return (int)size;
+}
+
+int init_rom(const char* filename) {
+	// appleIIp.rom is a 64K image with the ROM at $D000-$FFFF;
+	// a 12K file (D000-FFFF) is also accepted
+	uint8_t buf[0x10000];
+	int size = load_file(filename, buf, sizeof(buf));
+	if (size < 0) return -1;
+	if (size == 0x3000)
+		memcpy(&rom[0xD000], buf, 0x3000);
+	else if (size == 0x10000)
+		memcpy(&rom[0x0000], buf, 0x10000);
+	else
+		memcpy(&rom[0x10000 - size], buf, size);
 	return 0;
 }
 
-int init_videorom(char* video_filename) {
-
-	printf("Loading rom: %s\n", video_filename);
-	FILE* f = fopen(video_filename, "rb");
-	if (!f)
-	{
-		printf("Failed to open the file\n");
-		printf("Press any key to continue");
-		return -1;
-	}
-
-	fseek(f, 0, SEEK_END);
-	long size = ftell(f);
-	fseek(f, 0, SEEK_SET);
-
-	char* buf = (char*)malloc(size * sizeof(char));
-
-	int res = fread(buf, size, 1, f);
-	if (res != 1)
-	{
-		printf("Failed to read from file");
-		return -1;
-	}
-
-	memcpy(&video_rom[0x0000], buf, size);
-
-	return 0;
+int init_videorom(const char* video_filename) {
+	int size = load_file(video_filename, video_rom, sizeof(video_rom));
+	return size < 0 ? -1 : 0;
 }
 
-
+// RESET key
 void reset() {
-
 	if (card_videx) videxcard.reset();
+	if (card_saturn) saturncard.reset();
+	if (card_ssc) ssccard.reset();
+	if (card_mockingboard) mockingboardcard.reset(getclockticks());
+	if (card_z80softcard) z80card.reset();
+	if (card_diskii) diskiicard.reset();
+	c8_slot = -1;
+	halt6502 = false;
 	reset6502();
 }
+
+// power off / on
+void power_cycle() {
+	memset(ram, 0, sizeof(ram));
+	text_mode = true; mix_mode = false; video_page2 = false; hires_mode = false;
+	for (int i = 0; i < 4; i++) annunciator[i] = false;
+	card_videx_80col = false;
+	lastchar = 0;
+	reset();
+}
+
+static void print_help() {
+	printf(
+		"\nAppleII+ Emulator\n"
+		"usage: main [options]\n"
+		"  -rom <file>        system ROM (default appleIIp.rom)\n"
+		"  -video <file>      character ROM (default appleII_video_small.rom)\n"
+		"  -d1 <file>         Disk II drive 1 (slot 6) .dsk .do .po .nib\n"
+		"  -d2 <file>         Disk II drive 2 (slot 6)\n"
+		"  -disk2rom <file>   Disk II boot PROM (default disk2.rom)\n"
+		"  -s7 <file>         ProDOS ROM drive image in slot 7 (default GamesWithFirmware.po)\n"
+		"  -nos7              remove the ProDOS ROM drive from slot 7\n"
+		"  -mb4               Mockingboard in slot 4 (removes the Z80 SoftCard, slot 5 empty)\n"
+		"  -noz80 -nomb -nossc -novidex -nosaturn   remove a card\n"
+		"  -sscrom <file>     Super Serial Card firmware (default ssc.rom)\n"
+		"  -port <n>          Super Serial Card TCP port (default 1977, 0 = off)\n"
+		"  -mono              monochrome monitor\n"
+		"  -warp              run as fast as possible\n"
+		"  -nosound           no audio\n"
+		"  -scale <n>         window scale (default 2)\n"
+		"\n"
+		"  test / automation:\n"
+		"  -headless          no window and no sound\n"
+		"  -frames <n>        stop after n frames (60 per second)\n"
+		"  -type <text>       type the text (\\n = RETURN) after -typeat frames\n"
+		"  -typeat <n>        frame where typing starts (default 120)\n"
+		"  -dump              print the text screen when finished\n"
+		"  -screenshot <bmp>  save the screen when finished\n"
+		"  -serialecho        copy the serial card output to stdout\n"
+		"  -wav <file>        record the sound to a .wav file\n"
+		"  -trace <n>         print every 6502 instruction from frame n on (stderr)\n"
+		"\n"
+		"keys:\n"
+		"  Ctrl+F12 / Ctrl+Del   RESET          Ctrl+Shift+F12  power off/on\n"
+		"  F9   color/mono       F10  fullscreen      F11  warp speed\n"
+		"  Shift+Insert   paste the clipboard   Alt keys   paddle buttons\n"
+		"  drop a disk image on the window: drive 1 (hold Shift: drive 2)\n\n");
+}
+
+static void queue_text(const char *s) {
+	for (; *s; s++) {
+		uint8_t c = (uint8_t)*s;
+		if (c == '\\' && s[1] == 'n') { key_queue.push_back(0x0D); s++; continue; }
+		if (c == '\n' || c == '\r') { if (c == '\n') key_queue.push_back(0x0D); continue; }
+		if (c >= 0x61 && c <= 0x7A) c -= 0x20;
+		if (c < 0x80) key_queue.push_back(c);
+	}
+}
+
+static void update_title(SDL_Window *window) {
+	if (!window) return;
+	static std::string last;
+	char t[512];
+	snprintf(t, sizeof(t), "%s%s%s%s", EMULATOR_WINDOW_TITLE,
+		warp ? " [WARP]" : "",
+		(card_diskii && diskiicard.is_motor_on()) ? (diskiicard.get_active_drive() ? " [D2]" : " [D1]") : "",
+		(card_z80softcard && z80card.is_active()) ? " [Z80]" : "");
+	if (last != t) {
+		SDL_SetWindowTitle(window, t);
+		last = t;
+	}
+}
+
+static uint64_t perf_now_us() {
+	return (uint64_t)(SDL_GetPerformanceCounter() * 1000000.0 / SDL_GetPerformanceFrequency());
+}
+
 int main(int argc, char *argv[])
 {
+	int max_frames = -1;
+	const char *type_text = NULL;
+	int type_at = 120;
+	bool dump = false;
+	const char *screenshot = NULL;
+	bool sound = true;
+	bool s7_explicit = false, s7_off = false;
+	int scale = 2;
+	bool serial_echo = false;
+	bool port_explicit = false;
+	int trace_frame = -1;
+
+	for (int i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		bool has_next = i + 1 < argc;
+		if (!strcmp(a, "-rom") && has_next) filename = argv[++i];
+		else if (!strcmp(a, "-video") && has_next) video_filename = argv[++i];
+		else if (!strcmp(a, "-d1") && has_next) disk_filename[0] = argv[++i];
+		else if (!strcmp(a, "-d2") && has_next) disk_filename[1] = argv[++i];
+		else if (!strcmp(a, "-disk2rom") && has_next) disk2_rom_filename = argv[++i];
+		else if (!strcmp(a, "-s7") && has_next) { drive_filename = argv[++i]; s7_explicit = true; }
+		else if (!strcmp(a, "-nos7")) s7_off = true;
+		else if (!strcmp(a, "-mb4")) { mockingboard_slot = 4; card_z80softcard = false; }
+		else if (!strcmp(a, "-noz80")) card_z80softcard = false;
+		else if (!strcmp(a, "-nomb")) card_mockingboard = false;
+		else if (!strcmp(a, "-nossc")) card_ssc = false;
+		else if (!strcmp(a, "-novidex")) card_videx = false;
+		else if (!strcmp(a, "-nosaturn")) card_saturn = false;
+		else if (!strcmp(a, "-sscrom") && has_next) ssc_rom_filename = argv[++i];
+		else if (!strcmp(a, "-port") && has_next) { ssc_tcp_port = atoi(argv[++i]); port_explicit = true; }
+		else if (!strcmp(a, "-mono")) monochrome = true;
+		else if (!strcmp(a, "-warp")) warp = true;
+		else if (!strcmp(a, "-nosound")) sound = false;
+		else if (!strcmp(a, "-scale") && has_next) scale = atoi(argv[++i]);
+		else if (!strcmp(a, "-headless")) headless = true;
+		else if (!strcmp(a, "-frames") && has_next) max_frames = atoi(argv[++i]);
+		else if (!strcmp(a, "-type") && has_next) type_text = argv[++i];
+		else if (!strcmp(a, "-typeat") && has_next) type_at = atoi(argv[++i]);
+		else if (!strcmp(a, "-dump")) dump = true;
+		else if (!strcmp(a, "-screenshot") && has_next) screenshot = argv[++i];
+		else if (!strcmp(a, "-serialecho")) serial_echo = true;
+		else if (!strcmp(a, "-wav") && has_next) audio.wav_open(argv[++i]);
+		else if (!strcmp(a, "-trace") && has_next) trace_frame = atoi(argv[++i]);
+		else if (!strcmp(a, "-h") || !strcmp(a, "--help") || !strcmp(a, "-help")) { print_help(); return 0; }
+		else if (a[0] != '-' && !disk_filename[0]) disk_filename[0] = a;   // main disk.dsk
+		else { fprintf(stderr, "unknown option: %s\n", a); print_help(); return 1; }
+	}
+	if (scale < 1) scale = 1;
+
+	// slot 7 ProDOS ROM drive: default boot device only when no floppy is in drive 1
+	// (the autostart ROM boots the highest slot first)
+	card_prodos = !s7_off && (s7_explicit || disk_filename[0] == NULL);
+
 	///////////////////////////////////////////////////////////////////////////
 	memset(&ram, 0, 0x10000 * sizeof(uint8_t));
-	init_rom(filename);
+	if (init_rom(filename) < 0) return 1;
 	///////////////////////////////////////////////////////////////////////////
-	init_videorom(video_filename);
+	if (init_videorom(video_filename) < 0) return 1;
 	///////////////////////////////////////////////////////////////////////////
-	if (card_prodos) prodoscard.init(drive_filename);
+	if (card_prodos && prodoscard.init((char *)drive_filename) < 0) card_prodos = false;
 	///////////////////////////////////////////////////////////////////////////
-	if (card_videx) videxcard.card_videx_init();
+	if (card_videx) videxcard.card_videx_init(videx_rom_filename, videx_chars_filename);
+	///////////////////////////////////////////////////////////////////////////
+	if (card_diskii) {
+		diskiicard.init(disk2_rom_filename);
+		for (int d = 0; d < 2; d++)
+			if (disk_filename[d]) diskiicard.insert(d, disk_filename[d]);
+	}
+	///////////////////////////////////////////////////////////////////////////
+	if (card_ssc) {
+		ssccard.init(ssc_rom_filename, (headless && !port_explicit) ? 0 : ssc_tcp_port);
+		ssccard.echo_stdout = serial_echo;
+	}
 	///////////////////////////////////////////////////////////////////////////
 
-	trace = 0;
+	printf("\nSlots: 0=%s 2=%s 3=%s 4=%s 5=%s 6=%s 7=%s\n\n",
+		card_saturn ? "Saturn 128K" : "-",
+		card_ssc ? "Super Serial" : "-",
+		card_videx ? "Videx Videoterm" : "-",
+		card_z80softcard ? "Z80 SoftCard" : (card_mockingboard && mockingboard_slot == 4) ? "Mockingboard" : "-",
+		(card_mockingboard && mockingboard_slot == 5) ? "Mockingboard" : "-",
+		card_diskii ? "Disk II" : "-",
+		card_prodos ? "ProDOS ROM drive" : "-");
 
 	if (trace & TRACE_CPU)
 		log_6502 = 1;
-
 
 	init6502();
 	reset();
 	hookexternal(irqnotify);
 
+	SDL_Window* window = NULL;
+	SDL_Renderer* renderer = NULL;
+	SDL_Texture* texture = NULL;
 
+	if (!headless) {
+		if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_TIMER) != 0) {
+			fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+			return 1;
+		}
+		window = SDL_CreateWindow(
+			EMULATOR_WINDOW_TITLE,
+			SDL_WINDOWPOS_UNDEFINED,
+			SDL_WINDOWPOS_UNDEFINED,
+			FB_WIDTH * scale,
+			FB_HEIGHT * scale,
+			SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
+		);
+		renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+		if (!renderer) renderer = SDL_CreateRenderer(window, -1, 0);
+		SDL_RenderSetLogicalSize(renderer, FB_WIDTH, FB_HEIGHT);
+		texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, FB_WIDTH, FB_HEIGHT);
+		SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
+		SDL_StartTextInput();
+		if (SDL_NumJoysticks() > 0) {
+			joystick = SDL_JoystickOpen(0);
+			if (joystick) printf("Joystick: %s\n", SDL_JoystickName(joystick));
+		}
+		if (sound) audio.init(true);
+	}
+	else {
+		SDL_Init(SDL_INIT_TIMER);
+	}
+	mockingboardcard.set_rate(AUDIO_SAMPLE_RATE);
+	audio.begin(getclockticks());
 
+	if (type_text) queue_text(type_text);
 
+	int frame = 0;
+	float max_peak = 0;
+	uint64_t next_frame_us = headless ? 0 : perf_now_us();
+	const uint64_t frame_us = (uint64_t)(CYCLES_PER_FRAME * 1000000.0 / CPU_CLOCK);
 
-	SDL_Init(SDL_INIT_EVERYTHING);
-	SDL_Window* window = SDL_CreateWindow(
-		EMULATOR_WINDOW_TITLE,
-		SDL_WINDOWPOS_UNDEFINED,
-		SDL_WINDOWPOS_UNDEFINED,
-		(ZX80_WIDTH * ZX80_WINDOW_MULTIPLIER) + (ZX80_BORDER * 2),
-		(ZX80_HEIGHT * ZX80_WINDOW_MULTIPLIER) + (ZX80_BORDER * 2),
-		SDL_WINDOW_SHOWN
-	);
-
-
-
-	SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
-	Uint64 NOW = SDL_GetPerformanceCounter();
-	Uint64 LAST = 0;
-
-
-	/* This is the wrong way to do it but it's easier for the moment. We
-	   should track how much real time has occurred and try to keep cycle
-	   matched with that. The scheme here works fine except when the host
-	   is loaded though */
-
-	   /* We run 4000000 t-states per second */
-	   /* We run 200 cycles per I/O check, do that 100 times then poll the
-		  slow stuff and nap for 5ms. */
 	while (!done) {
 
+		if (!headless) {
+			SDL_Event event;
+			while (SDL_PollEvent(&event)) {
 
+				switch (event.type) {
 
-		SDL_Event event;
-		while (SDL_PollEvent(&event)) {
+				case SDL_QUIT:
+					done = 1;
+					break;
 
-			switch (event.type) {
-
-
-			case SDL_QUIT:
-				goto out;
-				break;
-
-			case SDL_KEYDOWN: {
-				int key = event.key.keysym.sym;
-
-				if ((key & 0xFF) == 0xe1) {
-					shift = true;
+				case SDL_DROPFILE: {
+					char *f = event.drop.file;
+					if (card_diskii) diskiicard.insert(shift ? 1 : 0, f);
+					SDL_free(f);
 					break;
 				}
-				else if ((key & 0xFF) == 0xe0) {
-					ctrl = true;
+
+				case SDL_TEXTINPUT: {
+					if (ctrl) break;
+					const char *t = event.text.text;
+					if ((uint8_t)t[0] < 0x80 && t[0] >= 0x20)
+						put_key((uint8_t)convert_ascii(t[0], false, shift));
 					break;
 				}
-				else if (key == 0x40000052) {
-					ctrl = true;
-					key = 'K';
-				}
-				else if (key == 0x40000051) {
-					ctrl = true;
-					key = 'J';
-				}
-				else if (key == 0x4000004f) {
-					ctrl = true;
-					key = 'U';
-				}
-				else if (key == 0x40000050) {
-					ctrl = true;
-					key = 'H';
+
+				case SDL_KEYDOWN: {
+					SDL_Keycode key = event.key.keysym.sym;
+					SDL_Keymod mod = SDL_GetModState();
+					shift = (mod & KMOD_SHIFT) != 0;
+					ctrl = (mod & KMOD_CTRL) != 0;
+
+					if (key == SDLK_LALT) button[0] = true;
+					else if (key == SDLK_RALT) button[1] = true;
+
+					if ((key == SDLK_F12 || key == SDLK_DELETE || key == SDLK_PAUSE) && ctrl) {
+						if (shift && key == SDLK_F12) power_cycle();
+						else reset();
+						break;
+					}
+					switch (key) {
+					case SDLK_RETURN: case SDLK_KP_ENTER: put_key(0x0D); break;
+					case SDLK_BACKSPACE: case SDLK_LEFT: put_key(0x08); break;
+					case SDLK_RIGHT: put_key(0x15); break;
+					case SDLK_UP: put_key(0x0B); break;
+					case SDLK_DOWN: put_key(0x0A); break;
+					case SDLK_ESCAPE: put_key(0x1B); break;
+					case SDLK_TAB: put_key(0x09); break;
+					case SDLK_F9: monochrome = !monochrome; break;
+					case SDLK_F10: {
+						Uint32 fs = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+						SDL_SetWindowFullscreen(window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+						break;
+					}
+					case SDLK_F11: warp = !warp; break;
+					case SDLK_F1: print_help(); break;
+					case SDLK_INSERT:
+						if (shift && SDL_HasClipboardText()) {
+							char *c = SDL_GetClipboardText();
+							queue_text(c);
+							SDL_free(c);
+						}
+						break;
+					default:
+						if (ctrl && key >= SDLK_a && key <= SDLK_z)
+							put_key((uint8_t)(key - SDLK_a + 1));
+						else if (ctrl && key == SDLK_2)  // ctrl-@
+							put_key(0x00);
+						break;
+					}
+					break;
 				}
 
-				int vkey = convert_ascii(key, ctrl, shift);
-				if (vkey != -1) {
-					//keyboard_down(&keyboard, vkey);
-					lastchar = vkey;
-
+				case SDL_KEYUP: {
+					SDL_Keycode key = event.key.keysym.sym;
+					SDL_Keymod mod = SDL_GetModState();
+					shift = (mod & KMOD_SHIFT) != 0;
+					ctrl = (mod & KMOD_CTRL) != 0;
+					if (key == SDLK_LALT) button[0] = false;
+					else if (key == SDLK_RALT) button[1] = false;
+					break;
+				}
 				}
 			}
-							  break;
 
-			case SDL_KEYUP: {
-				int key = event.key.keysym.sym;
-
-				if ((key & 0xFF) == 0xe1) {
-					shift = false;
-					break;
-				}
-				else if ((key & 0xFF) == 0xe0) {
-					ctrl = false;
-					break;
-				}
-				else if (key == 0x40000052) {
-					ctrl = false;
-					key = 'K';
-				}
-				else if (key == 0x40000051) {
-					ctrl = false;
-					key = 'J';
-				}
-				else if (key == 0x4000004f) {
-					ctrl = false;
-					key = 'U';
-				}
-				else if (key == 0x40000050) {
-					ctrl = false;
-					key = 'H';
-				}
-
-				if (ctrl && key == (char)0x7f){
-
-					reset();
-				}
-
-				int vkey = convert_ascii(key, ctrl, shift);
-				if (vkey != -1) {
-					lastchar = 0;
-					//keyboard_up(&keyboard, vkey);
-
-
-				}
-			}
-							break;
+			if (joystick) {
+				for (int a = 0; a < 2 && a < SDL_JoystickNumAxes(joystick); a++)
+					paddle[a] = (uint8_t)((SDL_JoystickGetAxis(joystick, a) + 32768) >> 8);
+				int nb = SDL_JoystickNumButtons(joystick);
+				for (int b = 0; b < 2 && b < nb; b++)
+					button[b] = SDL_JoystickGetButton(joystick, b) || button[b];
 			}
 		}
 
-
-
-
-
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-		SDL_RenderClear(renderer);
-		SDL_SetRenderDrawColor(renderer, 255, 255, 255, 0);
-
-
-
-
-
-
-
-
-
-
-		int i;
-		/* 36400 T states for base RC2014 - varies for others */
-		for (i = 0; i < 100; i++) {
-			/* FIXME: should check return and keep adjusting */
-			exec6502(tstate_steps);
-
-			//via_tick(via, tstate_steps);
-
+		// keys typed / pasted: one key each few frames, after the program read the last one
+		if (!key_queue.empty() && frame >= type_at && !(lastchar & 0x80)) {
+			if (key_queue_delay <= 0) {
+				put_key(key_queue.front());
+				key_queue.pop_front();
+				key_queue_delay = 2;
+			}
+			else key_queue_delay--;
 		}
 
-		poll_irq_event();
-
-		int y = 0;
-
-
-
-		if (card_videx_80col) {
-
-
-			int mode = 0;
-			int bitfactor = 1;
-			if (mode == 2)
-				bitfactor = 2;
-
-			for (int crow = 0; crow < 25; crow++) {
-
-
-				for (int ccol = 0; ccol < 80; ccol++) {
-
-					int vkeycode = videxcard.getCSLOTXX(ccol, crow);
-					bool has_cursor = videxcard.isCursorPosition(ccol, crow);
-					if (vkeycode != 0xa0 && vkeycode != 0x20 && vkeycode != 0x0)
-						int a = 1;
-
-					int bit_y = 0;
-					int x = ccol;
-					y = crow;
-
-					bool blink_clk_high = videxcard.videx_blink_mode && blink > 50 || blink > 100;
-
-
-					for (int i = 0; i < 9; i += bitfactor) {
-
-						int video_bits = videxcard.getVideoBits(vkeycode, i);
-
-						SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-
-						if (has_cursor && videxcard.videx_upperSLOT <= i && videxcard.videx_lowerSLOT >= i) {
-							if ((videxcard.videx_blink_cursor && blink_clk_high) || !videxcard.videx_blink_mode)
-								display_bit_80col(renderer, x, y, ~video_bits, bit_y, mode);
-						}
-						else
-							display_bit_80col(renderer, x, y, video_bits, bit_y, mode);
-						bit_y++;
-					}
-				}
-			}
-			blink++;
-			if (videxcard.videx_blink_mode && blink > 100 || blink > 200)
-				blink = 0;
-
+		int frames_to_run = warp ? 10 : 1;
+		for (int f = 0; f < frames_to_run; f++) {
+			run_cycles(CYCLES_PER_FRAME);
+			if (card_ssc) ssccard.poll();
+			if (warp)
+				audio.skip_frame(getclockticks(), card_mockingboard ? &mockingboardcard : NULL);
+			else
+				audio.end_frame(getclockticks(), card_mockingboard ? &mockingboardcard : NULL, !headless);
+			if (audio.peak > max_peak) max_peak = audio.peak;
 		}
-		else {
-			if (text_mode) {
-				for (int bank = 0; bank < 3; bank++) {
 
-					for (int base = 0; base < 8; base++) {
-						int addr_base = (video_page2 ? 0x800 : 0x400) + bank * 0x28 + base * 0x80;
+		frame++;
+		blink = frame;
 
-						for (int x = 0; x < 40; x++) {
+		if (!headless || ((max_frames > 0 && frame >= max_frames) && screenshot)) {
+			render_screen(frame);
+		}
 
-							unsigned char keymap_code = ram[addr_base + x];
+		if (!headless) {
+			SDL_UpdateTexture(texture, NULL, framebuffer, FB_WIDTH * 4);
+			SDL_RenderClear(renderer);
+			SDL_RenderCopy(renderer, texture, NULL, NULL);
+			SDL_RenderPresent(renderer);
+			update_title(window);
 
-							int keymap_address = keymap_code * 8;
-
-							int bit_y = 0;
-							int ka;
-
-							bool blink_clk_high = blink > 150;
-
-							for (ka = keymap_address; ka < keymap_address + 8; ka++) {
-								//display_bit(renderer, x, y, video_rom[ka], bit_y);
-
-								char video_bits = video_rom[ka];
-
-								if (text_mode) {
-#if VIDEO_ROM ==  0
-									bool normal_video = ((blink_clk_high && (video_bits & 0b10000000)) || (keymap_code & 0b10000000));
-#elif VIDEO_ROM == 1
-									bool normal_video = ((blink_clk_high && (video_bits & 0b01111111)) || (keymap_code & 0b10000000));
-#endif
-
-									draw_text(renderer, normal_video, ka, x, y, bit_y);
-								}
-								bit_y++;
-							}
-						}
-						y++;
-					}
+			// keep 59.92 frames per second
+			if (!warp) {
+				next_frame_us += frame_us;
+				uint64_t now = perf_now_us();
+				if (next_frame_us > now) {
+					uint64_t wait = next_frame_us - now;
+					if (wait > 1000) SDL_Delay((Uint32)(wait / 1000));
 				}
-			}
-			else if (!hires_mode) {
-				for (int bank = 0; bank < 3; bank++) {
-
-					for (int base = 0; base < 8; base++) {
-						int addr_base = (video_page2 ? 0x800 : 0x400) + bank * 0x28 + base * 0x80;
-
-						for (int x = 0; x < 40; x++) {
-
-							unsigned char keymap_code = ram[addr_base + x];
-
-							int keymap_address = keymap_code * 8;
-
-							int bit_y = 0;
-							int ka;
-
-							bool blink_clk_high = blink > 150;
-
-							for (ka = keymap_address; ka < keymap_address + 8; ka++) {
-								//display_bit(renderer, x, y, video_rom[ka], bit_y);
-
-								char video_bits = video_rom[ka];
-
-
-								if (mix_mode && y > 19) {
-									bool normal_video = ((blink_clk_high && (video_bits & 0b10000000)) || (keymap_code & 0b10000000));
-									draw_text(renderer, normal_video, ka, x, y, bit_y);
-								}
-								else {
-									draw_gr(renderer, keymap_code, x, y, bit_y);
-								}
-
-								bit_y++;
-							}
-						}
-						y++;
-					}
+				else if (now - next_frame_us > 100000) {
+					next_frame_us = now;   // too late (host busy): don't try to catch up
 				}
 			}
 			else {
-
-
-				for (int bank = 0; bank < 8; bank++) {
-					for (int base = 0; base < 8; base++) {
-						int addr_base = (video_page2 ? 0x4000 : 0x2000) + bank * 0x80 + base * 0x400;
-						int ka = 0;
-						for (int ii = 0; ii < 3; ii++) {
-							for (int x = 0; x < 0x27; x = x + 2) {
-								ka = addr_base + x + (0x28 * ii);
-								uint8_t vb1 = ram[ka];
-								uint8_t vb2 = ram[ka + 1];
-
-								uint8_t G1 = (vb1 & 0b10000000) > 0;
-								uint8_t G2 = (vb2 & 0b10000000) > 0;
-
-								uint8_t ct1 = (((vb1 >> 6) & 0b1) << 1) | ((vb2 >> 6) & 0b1);
-
-								SDL_Rect r;
-								if (vb1)
-									vb1 = vb1;
-								for (int b = 0; b < 6; b += 2)
-								{
-									uint8_t color = (vb1 >> b) & 0b11;
-									set_hgr_color_ct2(renderer, color, G1);
-									if (color != 0)
-										color = color;
-									r.x = (((x) * 7) + (b)) * ZX80_WINDOW_MULTIPLIER;
-									r.y = (y + 64 * ii)* ZX80_WINDOW_MULTIPLIER;
-									r.w = 2 * ZX80_WINDOW_MULTIPLIER;
-									r.h = ZX80_WINDOW_MULTIPLIER;
-									SDL_RenderFillRect(renderer, &r);
-								}
-
-								uint8_t color = ((vb1 >> 5) & 0b10) | (vb2 & 0b1);
-								set_hgr_color_ct1(renderer, color, G1);
-								r.x = (((x) * 7) + (6)) * ZX80_WINDOW_MULTIPLIER;
-								r.y = (y + 64 * ii)* ZX80_WINDOW_MULTIPLIER;
-								r.w = 1 * ZX80_WINDOW_MULTIPLIER;
-								r.h = ZX80_WINDOW_MULTIPLIER;
-								SDL_RenderFillRect(renderer, &r);
-
-								set_hgr_color_ct1(renderer, color, G2);
-								r.x = (((x) * 7) + (7)) * ZX80_WINDOW_MULTIPLIER;
-								r.y = (y + 64 * ii)* ZX80_WINDOW_MULTIPLIER;
-								r.w = 1 * ZX80_WINDOW_MULTIPLIER;
-								r.h = ZX80_WINDOW_MULTIPLIER;
-								SDL_RenderFillRect(renderer, &r);
-
-								for (int b = 1; b < 7; b += 2)
-								{
-									uint8_t color = (vb2 >> b) & 0b11;
-									set_hgr_color_ct2(renderer, color, G2);
-
-									r.x = (((x) * 7) + 7 + (b)) * ZX80_WINDOW_MULTIPLIER;
-									r.y = (y + 64 * ii)* ZX80_WINDOW_MULTIPLIER;
-									r.w = 2 * ZX80_WINDOW_MULTIPLIER;
-									r.h = ZX80_WINDOW_MULTIPLIER;
-									SDL_RenderFillRect(renderer, &r);
-								}
-							}
-
-						}
-						y += 1;
-					}
-
-					//}
-				}
-
-
-				if (mix_mode) {
-					y = 0;
-					for (int bank = 0; bank < 3; bank++) {
-
-						for (int base = 0; base < 8; base++) {
-							int addr_base = (video_page2 ? 0x800 : 0x400) + bank * 0x28 + base * 0x80;
-
-							for (int x = 0; x < 40; x++) {
-
-								unsigned char keymap_code = ram[addr_base + x];
-
-								int keymap_address = keymap_code * 8;
-
-								int bit_y = 0;
-								int ka;
-
-								bool blink_clk_high = blink > 150;
-
-								for (ka = keymap_address; ka < keymap_address + 8; ka++) {
-									//display_bit(renderer, x, y, video_rom[ka], bit_y);
-
-									char video_bits = video_rom[ka];
-
-									if (mix_mode && y > 19) {
-										bool normal_video = ((blink_clk_high && (video_bits & 0b10000000)) || (keymap_code & 0b10000000));
-										draw_text(renderer, normal_video, ka, x, y, bit_y);
-									}
-
-
-									bit_y++;
-								}
-							}
-							y++;
-						}
-					}
-				}
+				next_frame_us = perf_now_us();
 			}
-			blink++;
-			if (blink > 300)
-				blink = 0;
-
 		}
-		SDL_RenderPresent(renderer);
-	}
-out:
-	SDL_DestroyWindow(window);
 
-	exit(0);
+		if (trace_frame >= 0 && frame == trace_frame) log_6502 = 1;
+		if (max_frames > 0 && frame >= max_frames) done = 1;
+	}
+
+	if (dump) {
+		dump_text_screen(stdout);
+		printf("PC=%04X cycles=%llu z80=%d audio peak=%.3f\n", getPC(), (unsigned long long)getclockticks(), card_z80softcard ? (int)z80card.is_active() : -1, max_peak);
+	}
+	if (screenshot) save_screenshot(screenshot);
+
+	if (card_diskii) diskiicard.flush_all();
+	audio.close();
+	if (joystick) SDL_JoystickClose(joystick);
+	if (texture) SDL_DestroyTexture(texture);
+	if (renderer) SDL_DestroyRenderer(renderer);
+	if (window) SDL_DestroyWindow(window);
+	SDL_Quit();
+
+	return 0;
 }

@@ -50,6 +50,16 @@ private:
 
 public:
 
+	// RESET: like the Apple Language Card, the Saturn returns to
+	// "read ROM / write RAM, $D000 bank A, 16K bank 1"
+	void reset() {
+		ENRD = false;
+		ENWR = true;
+		ENWR1 = false;
+		bank = 'A';
+		g_uSaturnActiveBank = 1;
+	}
+
 	bool INH(uint16_t addr, bool RnotW) {
 
 		bool INHOE =
