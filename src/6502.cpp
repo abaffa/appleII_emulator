@@ -22,24 +22,20 @@
 #define _6502_PRIVATE
 #include "6502.h"
 
-int log_6502 = 0;
-
-// When set (e.g. by the Z80 SoftCard taking the bus) exec6502 returns after
-// the current instruction and the 6502 stays halted until it is cleared.
-volatile bool halt6502 = false;
 
 static uint16_t getvalue(void);
 static void putvalue(uint16_t saveval);
 
 //6502 CPU registers
-uint16_t pc;
-uint8_t sp, a, x, y, status;
+// (static: these short names must not leak to other modules)
+static uint16_t pc;
+static uint8_t sp, a, x, y, status;
 
 //helper variables
-uint64_t instructions = 0;	//keep track of total instructions executed
-uint64_t clockticks6502 = 0, clockgoal6502 = 0;
-uint16_t oldpc, ea, reladdr, value, result;
-uint8_t opcode, oldstatus;
+static uint64_t instructions = 0;	//keep track of total instructions executed
+static uint64_t clockticks6502 = 0, clockgoal6502 = 0;
+static uint16_t oldpc, ea, reladdr, value, result;
+static uint8_t opcode;
 
 //a few general functions used by various other functions
 static void push16(uint16_t pushval)
@@ -73,15 +69,15 @@ void reset6502(void)
 	a = 0;
 	x = 0;
 	y = 0;
-	sp = 0xFD;
-	status |= FLAG_CONSTANT | FLAG_INTERRUPT;
-	halt6502 = false;
+	sp = 0xFD;                             // NMOS 6502: three dummy stack pushes
+	status |= FLAG_CONSTANT | FLAG_INTERRUPT; // reset sets the I flag
+	clockticks6502 += 7;
 }
 
 
 //static void(*addrtable[256]) (void);
 //static void(*optable[256]) (void);
-uint8_t penaltyop, penaltyaddr;
+static uint8_t penaltyop, penaltyaddr;
 
 //addressing mode functions, calculates effective addresses
 static void imp(void)
@@ -204,24 +200,31 @@ static void adc(void)
 
 #ifndef NES_CPU
 	if (status & FLAG_DECIMAL) {
-		// NMOS 6502 decimal mode: Z flag comes from the binary sum,
-		// N and V from the intermediate (half adjusted) result.
-		uint16_t al = (a & 0x0F) + (value & 0x0F) + (uint16_t)(status & FLAG_CARRY);
-		if (al > 0x09)
-			al = ((al + 0x06) & 0x0F) + 0x10;
-		uint16_t sum = (uint16_t)(a & 0xF0) + (value & 0xF0) + al;
+		// NMOS 6502 decimal mode: Z from the binary sum, N and V from the
+		// intermediate result, C and A from the BCD adjusted result.
+		unsigned int tmp = (a & 0x0F) + (value & 0x0F) + (status & FLAG_CARRY);
+		if (tmp > 0x09)
+			tmp += 0x06;
+		if (tmp <= 0x0F)
+			tmp = (tmp & 0x0F) + (a & 0xF0) + (value & 0xF0);
+		else
+			tmp = (tmp & 0x0F) + (a & 0xF0) + (value & 0xF0) + 0x10;
 
 		zerocalc(result);
-		signcalc(sum);
-		overflowcalc(sum, a, value);
-		if (sum >= 0xA0)
-			sum += 0x60;
-		if (sum >= 0x100)
+		signcalc(tmp);
+		if (((a ^ tmp) & 0x80) && !((a ^ value) & 0x80))
+			setoverflow();
+		else
+			clearoverflow();
+
+		if ((tmp & 0x1F0) > 0x90)
+			tmp += 0x60;
+		if ((tmp & 0xFF0) > 0xF0)
 			setcarry();
 		else
 			clearcarry();
 
-		saveaccum(sum);
+		saveaccum(tmp);
 		return;
 	}
 #endif
@@ -602,13 +605,14 @@ static void php(void)
 static void pla(void)
 {
 	a = pull8();
+
 	zerocalc(a);
 	signcalc(a);
 }
 
 static void plp(void)
 {
-	status = pull8() | FLAG_CONSTANT;
+	status = (pull8() | FLAG_CONSTANT) & ~FLAG_BREAK;
 }
 
 static void rol(void)
@@ -640,7 +644,7 @@ static void ror(void)
 
 static void rti(void)
 {
-	status = pull8() | FLAG_CONSTANT;
+	status = (pull8() | FLAG_CONSTANT) & ~FLAG_BREAK;
 	value = pull16();
 	pc = value;
 }
@@ -653,11 +657,14 @@ static void rts(void)
 
 static void sbc(void)
 {
+	uint16_t m;
+	unsigned int borrow = (status & FLAG_CARRY) ? 0 : 1;	// sampled before the flags change
 	penaltyop = 1;
-	value = getvalue() ^ 0x00FF;
+	m = getvalue();
+	value = m ^ 0x00FF;
 	result = (uint16_t)a + value + (uint16_t)(status & FLAG_CARRY);
 
-	// NMOS 6502: all flags come from the binary operation
+	// flags are always computed from the binary result on the NMOS 6502
 	carrycalc(result);
 	zerocalc(result);
 	overflowcalc(result, a, value);
@@ -665,17 +672,14 @@ static void sbc(void)
 
 #ifndef NES_CPU
 	if (status & FLAG_DECIMAL) {
-		uint8_t m = (uint8_t)(value ^ 0xFF);
-		int borrow = (oldstatus & FLAG_CARRY) ? 0 : 1; // carry before this instruction
-		int al = (a & 0x0F) - (m & 0x0F) - borrow;
-		int ah = (a >> 4) - (m >> 4);
-		if (al < 0) {
-			al -= 6;
-			ah--;
-		}
-		if (ah < 0)
-			ah -= 6;
-		saveaccum(((ah << 4) | (al & 0x0F)));
+		unsigned int tmp = (unsigned int)(a & 0x0F) - (m & 0x0F) - borrow;
+		if (tmp & 0x10)
+			tmp = ((tmp - 6) & 0x0F) | ((unsigned int)(a & 0xF0) - (m & 0xF0) - 0x10);
+		else
+			tmp = (tmp & 0x0F) | ((unsigned int)(a & 0xF0) - (m & 0xF0));
+		if (tmp & 0x100)
+			tmp -= 0x60;
+		saveaccum(tmp);
 		return;
 	}
 #endif
@@ -762,16 +766,14 @@ static void tya(void)
 #ifdef UNDOCUMENTED
 static void lax(void)
 {
-	penaltyop = 1;
-	value = getvalue();
-	a = x = (uint8_t)(value & 0x00FF);
-
-	zerocalc(a);
-	signcalc(a);
+	lda();
+	ldx();
 }
 
 static void sax(void)
 {
+	// single bus write of A AND X (the old code wrote three times,
+	// which caused side effects on memory mapped I/O)
 	putvalue(a & x);
 }
 
@@ -913,7 +915,7 @@ static void putvalue(uint16_t saveval)
 void nmi6502(void)
 {
 	push16(pc);
-	push8((status & ~FLAG_BREAK) | FLAG_CONSTANT);	// hardware interrupts push B = 0
+	push8((status & ~FLAG_BREAK) | FLAG_CONSTANT);	// B clear: hardware interrupt
 	status |= FLAG_INTERRUPT;
 	pc = (uint16_t)read6502(0xFFFA) | ((uint16_t)read6502(0xFFFB) << 8);
 	clockticks6502 += 7;
@@ -924,7 +926,7 @@ void irq6502(void)
 	if ((status & FLAG_INTERRUPT) == FLAG_INTERRUPT)
 		return;		//abort if interrupts are inhibited
 	push16(pc);
-	push8((status & ~FLAG_BREAK) | FLAG_CONSTANT);	// hardware interrupts push B = 0 (ROM uses B to tell BRK from IRQ)
+	push8((status & ~FLAG_BREAK) | FLAG_CONSTANT);	// B clear: hardware interrupt
 	status |= FLAG_INTERRUPT;
 	pc = (uint16_t)read6502(0xFFFE) | ((uint16_t)read6502(0xFFFF) << 8);
 	clockticks6502 += 7;
@@ -932,20 +934,21 @@ void irq6502(void)
 
 static void(*loopexternal) (void);
 
+int log_6502 = 0;
 
 uint64_t exec6502(uint64_t tickcount)
 {
 	uint64_t startticks;
-	clockgoal6502 = clockticks6502 + tickcount;
+	clockgoal6502 += tickcount;
 
 	startticks = clockticks6502;
-	while (clockticks6502 < clockgoal6502 && !halt6502) {
-
+	while (clockticks6502 < clockgoal6502) {
 		opcode = read6502(pc++);
 		status |= FLAG_CONSTANT;
-		oldstatus = status;
 		if (log_6502) {
-			fprintf(stderr, "%04X: %02X | a:%02X x:%02X y:%02X sp:%02X st:%02X\n", pc - 1, opcode, a, x, y, sp, status);
+			fprintf(stderr, "A=%02X X=%02X Y=%02X SP=%02X P=%02X | %04X: %02X %02X %02X\n",
+				a, x, y, sp, status, pc - 1, opcode,
+				read6502_debug(pc), read6502_debug(pc + 1));
 		}
 		penaltyop = 0;
 		penaltyaddr = 0;
@@ -969,7 +972,6 @@ void step6502(void)
 {
 	opcode = read6502(pc++);
 	status |= FLAG_CONSTANT;
-	oldstatus = status;
 
 	penaltyop = 0;
 	penaltyaddr = 0;
@@ -977,7 +979,8 @@ void step6502(void)
 	(*addrtable[opcode]) ();
 	(*optable[opcode]) ();
 	clockticks6502 += ticktable[opcode];
-	//if (penaltyop && penaltyaddr) clockticks6502++;
+	if (penaltyop && penaltyaddr)
+		clockticks6502++;		// page crossing (as in exec6502)
 	clockgoal6502 = clockticks6502;
 
 	instructions++;
@@ -996,6 +999,11 @@ uint16_t getPC(void)
 	return (pc);
 }
 
+void setPC(uint16_t newpc)
+{
+	pc = newpc;
+}
+
 uint64_t getclockticks(void)
 {
 	return (clockticks6502);
@@ -1004,6 +1012,13 @@ uint64_t getclockticks(void)
 void waitstates(uint32_t n)
 {
 	clockticks6502 += n;
+}
+
+// base cycle count of the instruction being executed; with getclockticks()
+// (cycles before this instruction) it gives the cycle of its last bus access
+uint32_t getinstrcycles(void)
+{
+	return ticktable[opcode];
 }
 
 void init6502(void)
